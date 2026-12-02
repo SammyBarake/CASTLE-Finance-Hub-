@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { closingFiling, closingsToRead, isClosingFiling, milestonesFrom, ownFilings } from "./timeline";
+import { closingFiling, closingsToRead, isClosingFiling, milestonesFrom, ownFilings, signingChangeOfControl } from "./timeline";
 
 const f = (form: string, date: string, items = "", reportDate?: string) => ({ form, date, items, reportDate });
 
@@ -248,5 +248,18 @@ describe("isClosingFiling for a company that keeps reporting", () => {
     expect(isClosingFiling(preferred, preferred[0])).toBe(false);
     const control = [f("8-K", "2022-09-12", "1.01,3.02,5.01"), f("10-Q", "2023-05-10")];
     expect(isClosingFiling(control, control[0])).toBe(false);
+  });
+});
+
+describe("an Item 5.01 filed with the signing", () => {
+  const f = (date: string, form: string, items = "") => ({ date, form, items });
+  it("is no closing (Matinas / GH Power, Neuphoria / Scancell)", () => {
+    const filings = [f("2026-07-13", "8-K", "1.01,3.02,3.03,5.01,5.02,5.03,7.01,8.01,9.01"), f("2026-08-13", "10-Q"), f("2026-11-16", "10-Q")];
+    expect(signingChangeOfControl(filings[0], "2026-07-13")).toBe(true);
+    expect(closingFiling(filings, "2026-07-13")).toBeUndefined();
+  });
+  it("but the closing 8-K, with its Item 2.01, still is", () => {
+    const filings = [f("2026-07-13", "8-K", "1.01,5.01,9.01"), f("2026-12-01", "8-K", "2.01,3.01,5.01,9.01"), f("2026-12-02", "25-NSE")];
+    expect(closingFiling(filings, "2026-07-13")?.date).toBe("2026-12-01");
   });
 });

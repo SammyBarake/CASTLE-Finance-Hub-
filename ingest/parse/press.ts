@@ -60,6 +60,13 @@ export interface ParsedPress {
   item101?: boolean;
   /** Terms raised or amended ("Revised Agreement", "First Amendment to the Merger Agreement"): a higher price replaces the first. */
   amended?: boolean;
+  /**
+   * Merger 8-K, an amendment: the price per share changed but no single new one is stated ("agreed to reduce the per share
+   * merger consideration … such that … an amount in cash equal to … $68.00 plus … 0.0682 multiplied by …": Black Knight).
+   */
+  priceChanged?: boolean;
+  /** Merger 8-K, an amendment: "increases the Base Purchase Price from $1,910,000,000 to $1,960,000,000" (Vista Outdoor). */
+  valueChange?: { from: number; to: number };
   /** The headline buys a named part of the company ("Meredith Corporation's National Media Group"), beside another buyer's deal for the rest. */
   partOfTarget?: boolean;
   /** Merger 8-K: its Item 1.02 reports an earlier merger agreement ended, so this signing is a new deal, not that one. */
@@ -606,7 +613,8 @@ export const otherDollar = (t: string, dollarAt: number) => /[A-Z]$/.test(t.slic
  * cash": Fox / Roku). `before` and `after` are the text either side of the amount, within its sentence.
  */
 export function isCashLeg(before: string, after: string): boolean {
-  const shares = String.raw`(?:one|two|three|\d*\.?\d+(?:\s+of\s+(?:a|an|one))?|a fraction of(?: a| one)?|(?:a|such|that|the)\s+number\s+of)\s+(?:\(the\s[^()]{1,40}\)\s+)?(?:newly\s+issued\s+)?(?:validly\s+issued,?\s+)?(?:fully[- ]paid\s+(?:and\s+)?non-?assessable\s+)?(?:[A-Z][\w&.'’-]*\s+){0,4}(?:(?:class\s+[A-Z]\s+)?common\s+|ordinary\s+)?(?:[Ss]hares?|ADSs?|[Uu]nits?)\b`;
+  // ("$41.75 per share in cash and a fixed exchange ratio of 0.907 shares of Goodyear common stock": Cooper Tire.)
+  const shares = String.raw`(?:an?\s+(?:fixed\s+)?exchange\s+ratio\s+of\s+)?(?:one|two|three|\d*\.?\d+(?:\s+of\s+(?:a|an|one))?|a fraction of(?: a| one)?|(?:a|such|that|the)\s+number\s+of)\s+(?:\(the\s[^()]{1,40}\)\s+)?(?:newly\s+issued\s+)?(?:validly\s+issued,?\s+)?(?:fully[- ]paid\s+(?:and\s+)?non-?assessable\s+)?(?:[A-Z][\w&.'’-]*\s+){0,4}(?:(?:class\s+[A-Z]\s+)?common\s+|ordinary\s+)?(?:[Ss]hares?|ADSs?|[Uu]nits?)\b`;
   // The stock leg in dollars: "$68.50 per Share in cash and $16.50 per Share in Class A exchangeable subordinate voting shares".
   const inDollars = String.raw`\$\s?\d[\d.,]*\s+(?:per\s+[Ss]hare\s+)?(?:in|of|worth\s+of)\s+[^;.$]{0,90}?\b(?:[Ss]hares?|[Ss]tock|[Uu]nits?)\b`;
   const sentenceAfter = after.split(/(?<!\b(?:Inc|Corp|Co|Ltd|L\.P|U\.S|No))\.\s+(?=[A-Z])|;/)[0];
@@ -625,15 +633,21 @@ export function extractPrice(raw: string): number | null {
   // "31.50 USD per share" (Angelini / Catalyst).
   const t = raw.replace(/(?<![\d.,$])(\d{1,4}\.\d{2})\s+USD\s+(?=per\b)/g, "USD $1 ");
   const re =
-    /(?:(?:US|U\.S\.)?\$|\bUSD\s?)\s?(\d{1,4}(?:,\d{3})*(?:\.\d{1,4})?)\s*(?:in\s+cash\s+)?(?:per|a|\/)\s*(?:(?:[A-Z][\w&.'’\-]*\s){0,4})?(?:outstanding\s|issued\s)?(?:common\s|ordinary\s)?share(?:\d\b|\b)/gi;
+    /(?:(?:US|U\.S\.)?\$|\bUSD\s?)\s?(\d{1,4}(?:,\d{3})*(?:\.\d{1,4})?)\s*(?:in\s+cash\s+)?(?:per|a|\/)\s*(?:(?:[A-Z][\w&.'’\-]*\s(?:\d{1,2}\s)?){0,4})?(?:outstanding\s|issued\s)?(?:common\s|ordinary\s)?share(?:\d\b|\b)/gi;
   let best: { v: number; score: number } | null = null;
   let mixed: boolean | undefined;
   // "The transaction values each TopBuild share at $505" (QXO / TopBuild, a cash-or-stock election): the stated value of
   // each share, whatever its holder elects.
-  const each = /\bvalu(?:es|ing|ed)\s+each\s+(?:outstanding\s+)?(?:[A-Z][\w&.'’-]*\s+){0,4}(?:common\s+|ordinary\s+)?share(?:\s+of\s+(?:[A-Z][\w&.'’-]*\s+){1,4}(?:common\s+stock|ordinary\s+shares)?)?\s*\bat\s+(?:approximately\s+|about\s+)?(?:US\$|\$)\s?(\d{1,4}(?:,\d{3})*(?:\.\d{1,4})?)(?!,?\d|\.\d|\s*(?:million|billion))/i.exec(t);
+  // Also the company itself at a price per share: "Amended transaction terms value Black Knight at $75 per share" (ICE's
+  // revised terms: about $68 in cash and 0.0682 ICE shares).
+  const each =
+    /\bvalu(?:es|ing|ed)\s+each\s+(?:outstanding\s+)?(?:[A-Z][\w&.'’-]*\s+){0,4}(?:common\s+|ordinary\s+)?share(?:\s+of\s+(?:[A-Z][\w&.'’-]*\s+){1,4}(?:common\s+stock|ordinary\s+shares)?)?\s*\bat\s+(?:approximately\s+|about\s+)?(?:US\$|\$)\s?(\d{1,4}(?:,\d{3})*(?:\.\d{1,4})?)(?!,?\d|\.\d|\s*(?:million|billion))/i.exec(t) ??
+    /\bvalu(?:e|es|ing)\s+(?:[A-Z][\w&.'’-]*\s+){1,4}at\s+(?:approximately\s+|about\s+)?(?:US\$|\$)\s?(\d{1,4}(?:\.\d{1,4})?)\s+per\s+(?:[A-Z][\w&.'’-]*\s+)?share\b/.exec(t);
   if (each && !otherDollar(t, each.index! + each[0].lastIndexOf("$"))) {
     const v = num(each[1]);
-    if (v >= 0.05 && v < 10_000) best = { v, score: 3 };
+    // (The company valued at a price per share outranks the legs described after it: "… a mix of approximately $68 per
+    // share in cash and stock".)
+    if (v >= 0.05 && v < 10_000) best = { v, score: /\beach\b/i.test(each[0]) ? 3 : 5 };
   }
   // "the total $138.23 per-share consideration represents a 44% premium" (Broadcom / VMware, an election of $142.50 in cash or 0.2520 shares).
   if (!best) {
@@ -662,7 +676,8 @@ export function extractPrice(raw: string): number | null {
     if (/\bproposed\s+(?:purchase\s+|cash\s+)?price\s+of\s+$/i.test(clause)) continue;
     // What the buyer's own shares are counted at: "5 million shares of common stock at a mutually agreed-upon value of $185 per share" (Vistra / Cogentrix).
     if (/\bshares\s+of\s+(?:[\w-]+\s+){0,2}stock\s+at\s+a\s+(?:[\w-]+\s+){0,3}value\s+of\s+$/i.test(clause)) continue;
-    if (/par value|dividend|distribution|exercise price|conversion price|strike|warrants?|earnings|EPS|FFO|AFFO|net (?:income|loss)|book value|NAV\b|per share data|guidance|outlook|\bbid price\b/i.test(clause.slice(-70) + after.slice(0, 20))) continue;
+    // (Nor the buyer's "$28.00 per share reference price" a stock leg is worked out on: CenturyLink / Level 3, $66.50.)
+    if (/par value|dividend|distribution|exercise price|conversion price|strike|warrants?|earnings|EPS|FFO|AFFO|net (?:income|loss)|book value|NAV\b|per share data|guidance|outlook|\bbid price\b|\breference price\b/i.test(clause.slice(-70) + after.slice(0, 20))) continue;
     if (/\bpreferred\s+(?:stock|shares?)\b(?!\s+purchase\s+rights)[^.;$]{0,70}?(?:(?:at|for)\s+a\s+(?:combined\s+)?(?:purchase\s+|redemption\s+)?price\s+of|redeem(?:ed|able)\s+for|stated\s+value\s+(?:and\s+liquidation\s+preference\s+)?of|liquidation\s+preference\s+of)\s*(?:approximately\s+)?$/i.test(before)) continue;
     // A CVR or milestone payment ("plus one CVR worth up to $3.50 per share") is not the offer price.
     if (/contingent value right|\bCVRs?\b|milestones?|earn-?out|\bup to\s*$/i.test(clause.slice(-120))) continue;
@@ -677,8 +692,22 @@ export function extractPrice(raw: string): number | null {
     if (/repurchas|buy-?backs?|\bwill\s+sell\b(?:[^.;]|\.(?=\d)){0,60}\bshares\b/i.test(clause.slice(-120))) continue;
     // Nor the price the buyer's own shares are issued at as part of the payment ("the issuance of 111,948 New Common Shares
     // ("Consideration Shares") of $0.001 each at a price of $9.42 per Common Share": PPHC / Tancredi),
-    if (/\b(?:issu(?:e|ed|ance|ing)\s+(?:of\s+)?[\d,.]+\s+(?:million\s+)?(?:new\s+)?(?:[\w-]+\s+){0,2}shares\b|\bconsideration\s+shares\b)(?:[^.;]|\.(?=\d)){0,140}\bat\s+(?:a|an)\s+(?:issue\s+)?price\s+of\s*$/i.test(before)) continue;
+    // with or without a count ("Coherus will issue shares of its common stock at a price of $5.2831 per share to acquire all
+    // outstanding shares of Surface stock": the price the exchange ratio is worked out from), though never "the issued and
+    // outstanding shares … at a price of $21.50" (Darden's tender for Ruth's),
+    if (/\b(?:issu(?:e|ed|ance|ing)\s+(?:of\s+)?[\d,.]+\s+(?:million\s+)?(?:new\s+)?(?:[\w-]+\s+){0,2}shares\b|\bwill\s+issue\s+(?:new\s+)?shares\b|\bnewly\s+issued\s+shares\b|\bconsideration\s+shares\b)(?:[^.;]|\.(?=\d)){0,140}\bat\s+(?:a|an)\s+(?:issue\s+)?price\s+of\s*$/i.test(before)) continue;
+    // a part of a figure in brackets ("approximately $14.23 - $19.18 per share (including $8.11 per share in cash)": Green
+    // Dot's cash, beside an estimated range),
+    if (/\(\s*including\s+(?:approximately\s+|about\s+)?$/i.test(before)) continue;
+    // and the top of a range written with a dash ("estimated to be approximately $14.23 - $19.18 per share"): an estimate, not
+    // the offer.
+    if (/\$\s?[\d.,]+\s*[-–—]\s*$/.test(before)) continue;
     // a listing rule, or what someone else pays for new or resold shares.
+    // (Each price in a list of the shares sold: "Banc of California will sell approximately (i) 21.8 million shares of its
+    // common stock at a purchase price of $12.30 per share and (ii) 10.8 million shares of a new class … at a purchase price
+    // of $12.30 per share to the Investors" put the second beyond the clause: PacWest, an all-stock merger.)
+    const sentenceBefore = t.slice(Math.max(0, m.index! - 400), m.index!).split(/(?<!\b(?:Inc|Corp|Co|Ltd|L\.P|U\.S|No))\.\s+(?=[A-Z])/).pop() ?? "";
+    if (/\bwill\s+sell\s+(?:approximately\s+|about\s+)?(?:\([a-z0-9]{1,4}\)\s+)?[\d,.]+\s+(?:million\s+)?shares\b(?:[^.;]|\.(?=\d))*\bprice\s+of\s*$/i.test(sentenceBefore)) continue;
     if ((/\bPIPE\b/.test(clause) || /\bbid price\b|\bminimum bid\b|\bprivate (?:placement|offering)\b|\bregistered direct\b|\bpublic offering\b|\btarget\s+(?:stock\s+|share\s+)?price\b|\binvestors?\s+(?:will|would|shall)\s+be\s+issued\b|\bpreferred\s+(?:stock|shares?)\s+at\s+a\s+price\s+of\s*$|\bwill\s+sell\b(?:[^.;]|\.(?=\d)){0,120}\bto\b(?:[^.;]|\.(?=\d)){0,100}\bprice\s+of\s*$/i.test(clause))) continue;
     if (/(?:(?:average|closing|trading|market)(?: (?:stock|share|sale|trading))? price(?:\s+(?:on|as of)\s+[^,;$]{3,30}?)?|\bVWAP)(?: of)?(?: approximately| about)?\s*$|\badditional(?:\s+consideration)?,?\s*$/i.test(before)) continue;
     if (/\b(?:less|greater|more|lower|higher) than\s*$/i.test(before) && /\bprice\b|\bVWAP\b/i.test(clause.slice(-120))) continue;
@@ -806,7 +835,11 @@ export function extractPremium(text: string): number | null {
     stop.lastIndex = m[0].length;
     const ctx = raw.slice(0, stop.exec(raw)?.index ?? raw.length);
     const before = t.slice(Math.max(0, m.index! - 120), m.index!);
-    if (/conversion|convertible|notes?\b|exchangeable|exchange price|warrant/i.test(before + ctx.slice(0, 80))) continue;
+    // (Also a warrant's exercise price, named as such: "each with an exercise price of $15.375 per share, a 25% premium to the
+    // price paid on common stock", PacWest's investors.)
+    if (/conversion|convertible|notes?\b|exchangeable|exchange price|warrant|exercise price/i.test(before + ctx.slice(0, 80))) continue;
+    // …or over what investors paid ("a 100% premium to the price paid on common stock"): no market price.
+    if (/^[^.;]{0,40}?\b(?:to|over|above)\s+the\s+(?:price\s+paid|(?:issue|offering|subscription|exercise)\s+price)\b/i.test(ctx.slice(m[0].length))) continue;
     // "Core deposit premium of 18.2%", "deposits were acquired at a premium of approximately 1.6%", "Tangible book value premium
     // of 185%": what a bank pays over its deposits or book.
     if (/\b(?:deposits?\b[^.]{0,40}|book(?:\s+value)?\s+|NAV\s+)$/i.test(before)) continue;
@@ -968,6 +1001,10 @@ export function extractValue(raw: string, opts: { agreement?: boolean } = {}): {
       ? /^[^.]{0,120}\b(?:and|plus)\b[^.]{0,80}\b(?:shares|stock|units)\b/i.test(t.slice(m.index! + m[0].length, m.index! + m[0].length + 220))
       : /\b(?:shares|stock|units|equity)\b/i.test(t.slice(Math.max(0, m.index! - 200), m.index! + m[0].length + 120));
     if (/^(?:aggregate|total)\s+cash\s+consideration$/.test(lead) && (stockNear || (/^\s*of\b/i.test(m[0].slice(m[1].length)) && !toHolders) || /\bfrom\s*$/i.test(m[0].slice(0, m[0].indexOf("$"))))) continue;
+    // A share of the price: "Of that purchase price, $470 million will be distributed to Green Dot shareholders, while $155
+    // million will be invested into the bank" (Smith Ventures paid $690 million for Green Dot's fintech business).
+    // (At a sentence's start, or a named part of it: "The cash portion of the purchase price was reduced from $850 million".)
+    if (/(?:^|[.;:]\s+|\b(?:portion|part|balance|remainder)\s+)of\s+(?:that|the|this|such)\s+$/i.test(t.slice(Math.max(0, m.index! - 24), m.index!))) continue;
     // "an increase in the aggregate merger consideration to stockholders of approximately $10 million" is how much was added (Physicians Formula, $74.9M).
     if (/\b(?:increase|decrease|reduction)\s+(?:in|of)\s+(?:the\s+)?$/i.test(t.slice(Math.max(0, m.index! - 24), m.index!))) continue;
     // "Acquisition price of approximately $490 million" in the highlights, then "a cash and stock transaction valued (including outstanding AV Homes debt) at approximately $963 million" (Taylor Morrison).
@@ -1010,6 +1047,8 @@ export function extractValue(raw: string, opts: { agreement?: boolean } = {}): {
     // Nor a later instalment: "Thermo Fisher has agreed to pay $125 million in January 2027".
     const after = t.slice(m.index! + m[0].length, m.index! + m[0].length + 60);
     if (/^\s*(?:of|in)?\s*(?:(?:annual|annualized|run-rate|cost|revenue|pre-tax|net)\s+)*synerg/i.test(after)) continue;
+    // Nor a range, an estimate: "The implied aggregate value is estimated to be $825mm - $1.1bn" (Green Dot).
+    if (/^\s*[-–—]\s*(?:US)?\$\s?\d/.test(after)) continue;
     if (/^\s*in\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4}/.test(after)) continue;
     // Nor a year's activity: "valued at $212 billion in the year ended March 31, 2020" (a firm's track record).
     if (/^\s*(?:in|during|for|over) the (?:fiscal |twelve months |calendar )?(?:year|twelve months) ended/i.test(after)) continue;
@@ -1132,7 +1171,11 @@ export function extractValue(raw: string, opts: { agreement?: boolean } = {}): {
     // Not the deal: "As part of enabling the acquisition, … a private placement transaction … for approximately $7.5 million"
     // (Selectica / Iasta), "Safehold will acquire iStar's interest in the … funds in cash for $79 million".
     if (/\b(?:private placement|public offering|registered direct|equity financing|credit facility|term loan|notes? offering)\b/i.test(m[0])) continue;
-    if (/\w['’]s\s+(?:[\w%-]+\s+){0,3}(?:interests?|stake)\b/.test(m[0])) continue;
+    // (Or a part of the company bought from someone else: "Smith Ventures will acquire Green Dot's non-bank financial technology
+    // business assets and operations from CommerceOne for $690 million", while Green Dot itself merges into CommerceOne. Not
+    // the company's own sale of what is left of it: "Wyndham Worldwide will acquire La Quinta's hotel franchise and hotel
+    // management businesses for $1.95 billion", "Prologis will acquire IPT's wholly owned real estate assets for $3.99 billion".)
+    if (/\w['’]s\s+(?:[\w%-]+\s+){0,3}(?:interests?|stake)\b|\w['’]s\s+(?:[\w%-]+\s+){0,6}(?:business(?:es)?|assets|operations|division|unit|segment)\s+(?:and\s+(?:[\w%-]+\s+){0,2})?from\s+[A-Z]/.test(m[0])) continue;
     // The amount's own sentence after it: "… or approximately $158,700,000, subject to customary closing adjustments.
     // Founded in 1969, …" is a price.
     if (isNotDealValue(t.slice(end - 40, end) + t.slice(end, end + 50).split(SENTENCE_END)[0].split(/,\s+(?:expanding|representing|reflecting|which|adding|bringing|with)\b|\s+and\s+(?:has|had|generated|generates)\b/)[0])) continue;
@@ -1724,7 +1767,8 @@ export function extractAdvisors(t: string, acq: string, tgt: string, issuerRole:
     if (!role && heading && i - heading.at < 700) role = same(heading.name, tgt) ? "target" : same(heading.name, acq) ? "acquirer" : null;
     // Also a list running on: "For Olink, J.P. Morgan is serving as lead financial advisor, Goldman Sachs is serving as
     // financial advisor and Baker McKenzie as legal counsel."
-    if (!role && !r && last && i - last.at < 600 && (/\balso\b/i.test(clause) || (/^\s*,/.test(pre) && sameSentence))) role = last.role;
+    // ("Piper Sandler is serving as the lead financial advisor to ZeroFox and Stifel served as an additional financial advisor.")
+    if (!role && !r && last && i - last.at < 600 && (/\balso\b|\badditional\s*$/i.test(clause) || (/^\s*,/.test(pre) && sameSentence))) role = last.role;
     // "UBS Investment Bank is acting as lead buyside financial advisor."
     if (!role && !r) role = /\bbuy[- ]?side\s+$/i.test(pre) ? "acquirer" : /\bsell[- ]?side\s+$/i.test(pre) ? "target" : null;
     // A recipient that is neither party ("to the consortium", "to Mr. Musk"), or none, leaves nothing for an "also" to
@@ -1847,7 +1891,8 @@ export function isPrivateTarget(targetName: string, intro: string, targetTicker:
 const escapeRx = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // (A unit's name may carry a trademark sign: "MKS Inc.'s Ophir ® Optics Business".)
 const PART_WORDS =
-  /^(?:\s+[\w&.,®™℠-]+){0,5}?\s+(?:business(?:es)?|division|unit|assets|operations|segments?|portfolio|subsidiar(?:y|ies)|product lines?|products|brands?|plants?|facilit(?:y|ies)|stake|interest|properties|rights|patent(?:s|ed)?|proprietary|technolog(?:y|ies)|intellectual property|licen[cs]es?|platforms?)\b/i;
+  // (And a product line called solutions: "Wilshire Advisors' Risk and Performance Analytics Solutions", Clearwater.)
+  /^(?:\s+[\w&.,®™℠-]+){0,5}?\s+(?:business(?:es)?|division|unit|assets|operations|segments?|portfolio|subsidiar(?:y|ies)|product lines?|products|brands?|plants?|facilit(?:y|ies)|stake|interest|properties|rights|patent(?:s|ed)?|proprietary|technolog(?:y|ies)|intellectual property|licen[cs]es?|platforms?|solutions)\b/i;
 /** After a possessive: a part of the company ("'s valve unit", "'s Environmental Solutions Business"). */
 const PART_OF = { test: (rest: string) => /^\s+[a-z]/.test(rest) || PART_WORDS.test(rest) };
 
@@ -1867,6 +1912,12 @@ export function isCarveOut(headline: string, intro: string, targetName: string):
   // Branches bought from a bank ("… Announce Agreement to Acquire Vision Bank Branch Locations"), a business or a joint
   // venture ("… Remaining Ownership Interest in Mechanical Services Business", "… in Filter Joint Venture with Panasonic").
   if (/\b(?:Branch(?:es| Locations| Offices)?|Business(?:es)?|Joint(?: Venture)?)$/i.test(targetName.trim())) return true;
+  // A product under its service or trade mark: "Wilshire Axiom SM" (Clearwater bought "Wilshire Axiom SM, Wilshire Atlas SM,
+  // Wilshire Abacus" from Wilshire Advisors).
+  if (/(?:\s(?:SM|TM)|[®™℠])$/.test(targetName.trim())) return true;
+  // The headline buys a part of the named company: "… Definitive Agreement to Acquire U.S. Operations of Vyant Bio, Inc.
+  // Subsidiary" (vivoPharm's US business). ("Operations of" in the text is checked below.)
+  if (new RegExp(`\\b(?:operations|business(?:es)?|assets|division|unit)\\s+of\\s+${escapeRx(targetName)}(?:['’]s?)?\\s+(?:subsidiar(?:y|ies)|unit)\\b`, "i").test(headline)) return true;
   // A reporting segment, a division or intellectual property ("Electronics and Software Reportable Business Segment",
   // "Food Production and Processing IP"); a company of that name carries a legal suffix ("… IP Holdings, Inc.").
   // (After another word: Twilio bought a company called Segment.)
@@ -2334,7 +2385,11 @@ export function parsePressRelease(textIn: string, ctx: PressContext): ParsedPres
   const targetOnOtc = target.exchange ? /^OTC/.test(target.exchange) : !!listing && /\b(?:OTC\w*(?:\s+(?:Pink|Markets?))?|OTCMKTS)\s*:/.test(listing) && !/\b(?:NYSE|NASDAQ|Nasdaq|Cboe)\b/.test(listing);
   const pricePerShare = extractPrice(terms);
   const consideration = extractConsideration(terms);
-  const amended = /\b(?:amend(?:s|ed|ment)?|revis(?:e|es|ed)|increas(?:e|es|ed)|rais(?:e|es|ed)|improved|sweeten\w*)\b[^.]{0,60}\b(?:offer|bid|price|proposal|merger|agreement|consideration|terms|acquisition)\b/i.test(headline);
+  // The thing amended follows within three words ("Announce Amended Merger Agreement", "Increases Offer", "Amendment and
+  // Extension to Merger Agreement"). Not money raised ("Syros to Raise Approximately $190 Million Through Merger with TYME"), nor another subject
+  // before a deal named later ("Tenable Increases Focus on Cloud Security with Agreement to Acquire … Ermetic", "CECO
+  // Environmental Raises Full Year 2023 Outlook, Announces Acquisition of Kemco Systems"): an amendment creates no record.
+  const amended = /\b(?:amend(?:s|ed|ment)?|revis(?:e|es|ed)|increas(?:e|es|ed)|rais(?:e|es|ed)(?!\s+(?:(?:approximately|about|over|up\s+to|more\s+than|nearly)\s+)?(?:US)?\$)|improved|sweeten\w*)\s+(?:(?:to|its|the|their|an?|of)\s+)?(?:[\w&'’-]+\s+){0,3}?(?:offers?|bids?|price|proposals?|merger|agreements?|consideration|terms)\b/i.test(headline);
 
   return {
     kind,

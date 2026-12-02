@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { htmlToText } from "../text";
-import { definedEntities, extractMergerPrice, item101, parseMergerItem } from "./eightk";
-import { extractConsideration } from "./press";
+import { definedEntities, extractMergerPrice, item101, parseMergerItem, parseReleaseDoc, raisedPrice, reducedPrice } from "./eightk";
+import { extractConsideration, parsePressRelease } from "./press";
 
 // Synthetic Item 1.01 sections in the style of real merger 8-Ks.
 const TARGET_SIDE = `UNITED STATES SECURITIES AND EXCHANGE COMMISSION FORM 8-K
@@ -411,5 +411,89 @@ describe("the sponsor behind a shell, from an Item 1.01", () => {
       ctx,
     );
     expect(p?.acquirer.name).toBe("Northwind Capital Private Equity");
+  });
+});
+
+describe("amended terms in a merger 8-K (December 2026 research fixes)", () => {
+  const ctx = { filerName: "Brightline Software, Inc.", filerTickers: [] };
+  const head = `FORM 8-K
+Item 1.01 Entry into a Material Definitive Agreement.
+`;
+
+  it("reads a raise past a long description of the shares, the par value's period included (Everbridge $28.60 to $35.00)", () => {
+    const text = `${head}On February 29, 2024, Brightline Software, Inc. ("Brightline") entered into an Amended and Restated Agreement and Plan of Merger ("A&R Merger Agreement"), by and among Brightline, Project Lantern Parent, LLC ("Parent") and Project Lantern Merger Sub, Inc. ("Merger Sub"), which amends and restates the previously announced Agreement and Plan of Merger, dated as of February 4, 2024. Merger Sub will merge with and into Brightline (the "Merger"). Parent and Merger Sub are affiliates of funds managed by Harbor Peak Capital.
+The A&R Merger Agreement increases the consideration to be paid with respect to each share of common stock of Brightline, par value $0.001 per share ("Common Stock"), outstanding immediately prior to the effective time of the Merger (subject to certain exceptions, including shares owned by stockholders who have properly exercised appraisal rights in accordance with Section 262 of the General Corporation Law of the State of Delaware) from $28.60 per share in cash to $35.00 per share in cash, without interest thereon.
+Item 9.01 Financial Statements and Exhibits.`;
+    expect(parseMergerItem(text, ctx)).toMatchObject({ amended: true, pricePerShare: 35 });
+  });
+
+  it("reads a raise stated with no earlier price (Surgery Partners $25.00)", () => {
+    const text = `${head}Amendment to Agreement and Plan of Merger
+On November 8, 2026, Brightline Software, Inc., a Delaware corporation (the "Company"), entered into Amendment No. 1 to Agreement and Plan of Merger (the "Amendment") with Spyglass Topco, LLC ("Parent") and Spyglass Merger Subsidiary, Inc. ("Merger Subsidiary"), which amends the previously announced Agreement and Plan of Merger, dated October 23, 2026, pursuant to which Merger Subsidiary will merge with and into the Company.
+Merger Consideration
+The Amendment increases the merger consideration to be paid by Parent for each share of the Company Common Stock (other than the Rollover Shares) to $25.00 per share in cash and further provides for monthly ticking fees.
+Item 9.01 Financial Statements and Exhibits.`;
+    expect(parseMergerItem(text, ctx)).toMatchObject({ kind: "update", amended: true, pricePerShare: 25 });
+  });
+
+  it("reads a cut set out as lettered old and new terms, the CVR left aside (Lisata $5.00 -> $4.00)", () => {
+    const text = `${head}On May 29, 2026, Brightline Software, Inc. (the "Company") and Kuva Labs Inc., a Delaware corporation ("Parent"), together with Kuva Acquisition Corp. ("Purchaser"), entered into an amendment (the "Amendment") to the previously announced Agreement and Plan of Merger, dated as of March 6, 2026. Pursuant to the Amendment, the Company, Parent and Purchaser agreed to amend the offer price per share of common stock, par value $0.001 per share (the "Common Shares"), of the Company under the Original Merger Agreement from (A) (i) $5.00 per Common Share, net to the seller in cash, without interest, but subject to any applicable withholding of taxes plus (ii) one (1) non-tradeable contingent value right (each, a "CVR") which represents the contractual right to receive a contingent cash payment of $1.00 per CVR, subject to achievement of a specified milestone, to (B) (i) $4.00 per Common Share, net to the seller in cash, without interest, but subject to any applicable withholding of taxes plus (ii) one non-tradeable contingent value right which represents the contractual right to receive two contingent cash payments of up to an aggregate of $3.00 per CVR.
+Item 9.01 Financial Statements and Exhibits.`;
+    expect(reducedPrice(text)).toBe(4);
+    expect(raisedPrice(text)).toBeNull();
+  });
+
+  it("reads a price per Common Share (FBL Financial $56.00, then $61.00)", () => {
+    const signing = `${head}On January 11, 2021, Brightline Software, Inc., an Iowa corporation (the "Company"), entered into an Agreement and Plan of Merger (the "Merger Agreement") with Harvest Mutual Insurance Company ("Parent") and Harvest Merger Sub, Inc. ("Merger Sub"). Merger Sub will merge with and into the Company. Each outstanding Common Share of the Company will be converted into the right to receive $56.00 per Common Share in cash, without interest (the "Merger Consideration").
+Item 9.01 Financial Statements and Exhibits.`;
+    expect(parseMergerItem(signing, ctx)?.pricePerShare).toBe(56);
+  });
+
+  it("marks a price moved by a formula it doesn't total, past a cross-reference to Item 8.01 (Black Knight)", () => {
+    const text = `${head}On March 7, 2023, Brightline Software, Inc., a Delaware corporation ("Brightline"), entered into Amendment No. 1 (the "Amendment") to the previously announced Agreement and Plan of Merger, dated as of May 4, 2022, with Keystone Exchange, Inc., a Delaware corporation ("Keystone"), and Sand Merger Sub Corporation ("Sub"). Sub will merge with and into Brightline (the "Merger"). The Amendment was entered into in connection with the Divestiture Agreement, as described in Item 8.01 of this Current Report on Form 8-K.
+Pursuant to the Amendment, Brightline, Keystone and Sub have agreed to reduce the per share merger consideration to be paid by Keystone such that each share of common stock of Brightline will be converted into, at the election of the holder thereof, the right to receive an amount in cash equal to the sum of (x) $68.00 plus (y) the product of 0.0682 multiplied by the Average Keystone Stock Price.
+Item 8.01 Other Events.
+Item 9.01 Financial Statements and Exhibits.`;
+    expect(parseMergerItem(text, ctx)).toMatchObject({ amended: true, pricePerShare: null, priceChanged: true });
+  });
+
+  it("reads a total changed from one amount to another, never a cash leg as the price (Vista Outdoor)", () => {
+    const text = `${head}As previously disclosed, on October 15, 2023, Brightline Software, Inc. (the "Company") entered into an Agreement and Plan of Merger (the "Merger Agreement") with Trailhead Group a.s. ("Parent") and Trailhead Merger Sub Inc. ("Merger Sub"), pursuant to which Merger Sub will merge with and into the Company. Each share would be converted into the right to receive (a) one share of common stock of Spinco and (b) $12.90 in cash (the "Cash Consideration").
+On May 27, 2024, the Parties entered into the first amendment to the Merger Agreement (the "First Amendment"). The First Amendment:
+1. increases the Base Purchase Price from $1,910,000,000 to $1,960,000,000;
+2. increases the Cash Consideration from $12.90 to $16.00 in cash per share of Company Common Stock.
+Item 9.01 Financial Statements and Exhibits.`;
+    const p = parseMergerItem(text, ctx);
+    expect(p).toMatchObject({ amended: true, pricePerShare: null, valueChange: { from: 1_910_000_000, to: 1_960_000_000 } });
+    expect(p?.priceChanged).toBeUndefined();
+  });
+
+  it("finds no sale of the company in its own new holding company buying another (Endo's inversion with Paladin)", () => {
+    const text = `${head}Arrangement Agreement
+On November 5, 2013, Brightline Software, Inc., a Delaware corporation ("Brightline"), entered into an Arrangement Agreement (the "Arrangement Agreement"), among Brightline, Sportsfield Limited, a company incorporated in Ireland ("New Brightline"), RDS Merger Sub, LLC, a Delaware limited liability company and a wholly owned subsidiary of New Brightline ("Merger Sub"), and Maple Labs Inc., a corporation incorporated under the laws of Canada ("Maple"). Under the terms of the Arrangement Agreement, (a) New Brightline will acquire Maple pursuant to a plan of arrangement under Canadian law and (b) Merger Sub will merge with and into Brightline, with Brightline as the surviving corporation in the merger. At the effective time of the Merger, each share of Brightline common stock will be converted into the right to receive one New Brightline ordinary share.
+Item 9.01 Financial Statements and Exhibits.`;
+    expect(parseMergerItem(text, ctx)).toBeNull();
+  });
+});
+
+describe("parseReleaseDoc: an 8-K's own text found by a release search", () => {
+  it("is read as the 8-K, not as a release headed 'Item 1.01' (Black Knight's 425 on selling Optimal Blue)", () => {
+    const text = `FORM 8-K
+If an emerging growth company, indicate by check mark if the registrant has elected not to use the extended transition period for complying with any new or revised financial accounting standards provided pursuant to Section 13(a) of the Exchange Act. ☐
+
+Item 1.01 Entry into a Material Definitive Agreement.
+
+As previously announced, on May 4, 2022, Black Knight, Inc. (NYSE: BKI), a Delaware corporation ("Black Knight"), entered into an Agreement and Plan of Merger (the "Merger Agreement") with Intercontinental Exchange, Inc., a Delaware corporation ("ICE"), and Sand Merger Sub Corporation ("Sub"). Sub will merge with and into Black Knight (the "Merger"). On July 14, 2023, at the request of ICE, Black Knight entered into an Equity Purchase Agreement with Project Badger Holdco Inc. ("Purchaser"), a subsidiary of Constellation Software Inc. (TSX: CSU) ("Constellation"), under which Purchaser will purchase Black Knight's Optimal Blue business division from Black Knight for $700 million in cash.
+Item 9.01 Financial Statements and Exhibits.
+Exhibit 99.1
+Intercontinental Exchange and Black Knight Announce Agreement
+to Sell Black Knight's Optimal Blue Business to Constellation Software Inc.
+ATLANTA & NEW YORK, July 17, 2023 - (BUSINESS WIRE)- Intercontinental Exchange, Inc. (NYSE: ICE) and Black Knight, Inc. (NYSE: BKI) today announced that, in connection with their previously announced merger agreement for ICE's acquisition of Black Knight, they have agreed to sell Black Knight's Optimal Blue business to a subsidiary of Constellation Software Inc. (TSX: CSU).
+Under terms of the divestiture agreement, Constellation will acquire Black Knight's Optimal Blue business for $700 million.`;
+    const ctx = { filerName: "Black Knight, Inc.", filerTickers: ["BKI"] };
+    expect(parsePressRelease(text, ctx)?.acquirer.name).toMatch(/Constellation/);
+    const p = parseReleaseDoc(text, ctx);
+    expect(p?.acquirer.name).not.toMatch(/Constellation/);
+    expect(p?.headline).toMatch(/8-K Item 1\.01/);
   });
 });

@@ -1106,3 +1106,73 @@ describe("a number of shares worth a stated amount", () => {
     expect(extractConsideration(t)).toBe("Stock");
   });
 });
+
+describe("decoys the December 2026 research found in stored deals", () => {
+  it("not the price an equity raise sells shares at, however far down a list (PacWest / Banc of California)", () => {
+    const t = "Under the terms of the merger agreement, PacWest stockholders will receive 0.6569 of a share of Banc of California common stock for each share of PacWest common stock. In the equity capital raise transaction, Banc of California will sell approximately (i) 21.8 million shares of its common stock at a purchase price of $12.30 per share and (ii) 10.8 million shares of a new class of its non-voting, common-equivalent stock at a purchase price of $12.30 per share to the Investors.";
+    expect(extractPrice(t)).toBeNull();
+  });
+
+  it("not a warrant's premium, nor one over the price investors paid (PacWest)", () => {
+    const t = "The Centerbridge Investors will receive warrants to purchase approximately 3.0 million shares of Banc of California common stock, each with an exercise price of $15.375 per share, a 25% premium to the price paid on common stock. The warrants carry a term of seven years but are subject to mandatory exercise when the market price reaches $24.60 over a specified period, a 100% premium to the price paid on common stock.";
+    expect(extractPremium(t)).toBeNull();
+  });
+
+  it("not a cash part in brackets, the top of an estimated range, a part of the price, or a part of the company's sale (Green Dot)", () => {
+    const t = "Smith Ventures will acquire Green Dot's non-bank financial technology business assets and operations from CommerceOne for $690 million in an all-cash transaction. Of that purchase price, $470 million will be distributed to Green Dot shareholders, while $155 million will be invested into the bank. The implied value to shareholders of Green Dot is estimated to be approximately $14.23 - $19.18 per share (including $8.11 per share in cash) based on an assumed tangible book value multiple. The implied aggregate value is estimated to be $825mm - $1.1bn (including $470mm in cash).";
+    expect(extractPrice(t)).toBeNull();
+    expect(extractValue(t)).toBeNull();
+  });
+
+  it("the stated total, not the cash beside a fixed exchange ratio (Goodyear / Cooper Tire $54.36)", () => {
+    const t = "Cooper shareholders will receive $41.75 per share in cash and a fixed exchange ratio of 0.907 shares of Goodyear common stock per Cooper share for a total equity value of approximately $2.8 billion. Based on Goodyear's closing stock price on February 19, 2021, the implied cash and stock consideration to be received by Cooper shareholders is $54.36 per share, representing a premium of 24% to Cooper's closing stock price on February 19, 2021.";
+    expect(extractPrice(t)).toBe(54.36);
+  });
+
+  it("not the price the buyer issues its own shares at (Coherus / Surface Oncology)", () => {
+    expect(extractPrice("Under the terms of the agreement, Coherus will issue shares of its common stock at a price of $5.2831 per share to acquire all outstanding shares of Surface stock for a total value equal to the sum of $40 million plus Surface's net cash at closing.")).toBeNull();
+  });
+
+  it("the company valued at a price per share, over the legs described after it (Black Knight's amended terms, $75)", () => {
+    expect(extractPrice("The amended merger agreement terms value Black Knight at $75 per share, or a market value of $11.7 billion, with consideration in the form of a mix of approximately $68 per share in cash and stock with an exchange ratio of 0.0682.")).toBe(75);
+  });
+
+  it("money raised is no raised offer (Syros / TYME)", () => {
+    const text = `EX-99.1
+Syros to Raise Approximately $190 Million Through Merger with TYME Technologies and Concurrent Private Placement
+CAMBRIDGE, Mass., July 5, 2022 -- Syros Pharmaceuticals, Inc. (NASDAQ: SYRS) and TYME Technologies, Inc. (NASDAQ: TYME) today announced that they have entered into a definitive merger agreement under which Syros will acquire TYME in an all-stock transaction.`;
+    expect(parsePressRelease(text, { filerName: "Syros Pharmaceuticals, Inc.", filerTickers: ["SYRS"] })?.amended).toBeUndefined();
+  });
+
+  it("an additional adviser with no recipient is the previous one's (ZeroFox / Stifel)", () => {
+    const t = "Advisors Piper Sandler is serving as the lead financial advisor to ZeroFox and Stifel served as an additional financial advisor. Venable LLP is serving as legal advisor to ZeroFox. BTIG and Evercore are serving as financial advisors for Haveli Investments.";
+    expect(extractAdvisors(t, "Haveli Investments", "ZeroFox Holdings, Inc.", null, null)).toEqual({ acquirerAdvisors: ["BTIG", "Evercore"], targetAdvisors: ["Piper Sandler", "Stifel"] });
+  });
+
+  it("no sale of the company: a subsidiary's operations, a product line under a mark (Vyant Bio, Clearwater / Wilshire)", () => {
+    const vyant = `EX-99.1
+Reaction Biology and Vyant Bio Announce Closing of Definitive Agreement to Acquire U.S. Operations of Vyant Bio, Inc. Subsidiary
+Malvern, PA, November 3, 2022 - Reaction Biology Corporation ("Reaction") and Vyant Bio, Inc. ("Vyant Bio") (Nasdaq: VYNT) today announced that the companies have closed on a definitive agreement for Reaction to acquire Vyant Bio's subsidiary vivo Pharm LLC. The purchase price for this transaction is $5.5 million in an upfront cash payment.`;
+    expect(parsePressRelease(vyant, { filerName: "Vyant Bio, Inc.", filerTickers: ["VYNT"] })).toBeNull();
+    const wilshire = `EX-99.1
+Clearwater Analytics Completes Acquisition of Wilshire Advisors' Risk and Performance Analytics Solutions
+BOISE, Idaho, April 22, 2024 -- Clearwater Analytics (NYSE: CWAN) today announced that it has completed its acquisition of Wilshire Advisors' risk and performance analytics solutions.`;
+    expect(parsePressRelease(wilshire, { filerName: "Clearwater Analytics Holdings, Inc.", filerTickers: ["CWAN"] })).toBeNull();
+  });
+});
+
+describe("prices the December 2026 fixes must keep", () => {
+  it("a tender's price over the issued and outstanding shares (Darden / Ruth's $21.50)", () => {
+    expect(extractPrice("Darden's tender offer for all of the issued and outstanding shares of Ruth's common stock at a price of $21.50 per share, without interest, net to the seller in cash, expired as scheduled.")).toBe(21.5);
+  });
+  it("a total in cash and stock (Disney / 21st Century Fox $38, Rovi / TiVo $10.70)", () => {
+    expect(extractPrice("The Walt Disney Company today announced that it has signed an amended acquisition agreement with Twenty-First Century Fox, Inc., for $38 per share in cash and stock.")).toBe(38);
+    expect(extractPrice("Rovi will acquire TiVo for $10.70 per share in cash and stock, approximately $1.1 billion in aggregate consideration. Rovi will pay $2.75 per share in cash, or approximately $277 million.")).toBe(10.7);
+  });
+  it("the implied total per target share, not the buyer's reference price (CenturyLink / Level 3 $66.50)", () => {
+    expect(extractPrice("Level 3 shareholders will receive $26.50 per share in cash and a fixed exchange ratio of 1.4286 shares of CenturyLink stock for each Level 3 share they own, which implies a purchase price of $66.50 per Level 3 share (based on a CenturyLink $28.00 per share reference price) and a premium of approximately 42 percent.")).toBe(66.5);
+  });
+  it("the whole company's remaining business, bought from no one else (Wyndham / La Quinta $1.95 billion)", () => {
+    expect(extractValue("Wyndham Worldwide Corporation and La Quinta Holdings Inc. announced today that they have entered into a definitive agreement under which Wyndham Worldwide will acquire La Quinta's hotel franchise and hotel management businesses for $1.95 billion in cash.")?.usd).toBe(1_950_000_000);
+  });
+});

@@ -6,7 +6,7 @@
 import { flatten } from "../text";
 import type { Consideration } from "../../lib/types";
 import { cleanPartyName, isPlaceholderBuyer, isPlausibleName, normalizeName, sameCompany } from "./names";
-import { circularAbroad, datelinesOf, extractConsideration, extractValue, isCashLeg, otherDollar, type ParsedPress, type PressContext, buyInOf } from "./press";
+import { circularAbroad, datelinesOf, extractConsideration, extractValue, isCashLeg, otherDollar, parsePressRelease, type ParsedPress, type PressContext, buyInOf } from "./press";
 import { buyerBehindParent, jointBuyers } from "./sponsor";
 
 interface Entity {
@@ -57,7 +57,9 @@ export function item101(text: string): string | null {
   const start = t.search(/Item\s*1\.01[\s.:\-–—]*Entry into (?:a )?Material Definitive Agreement/i);
   if (start < 0) return null;
   const rest = t.slice(start + 20);
-  const end = rest.search(/Item\s*(?:1\.02|2\.0\d|3\.0\d|5\.0\d|7\.01|8\.01|9\.01)\b/i);
+  // The next heading, not a cross-reference to one: "The Amendment was entered into in connection with the Divestiture
+  // Agreement, as described in Item 8.01 of this Current Report" cut Black Knight's section before its new terms.
+  const end = rest.search(/(?<!\b(?:in|under|to|see|and|or)\s)Item\s*(?:1\.02|2\.0\d|3\.0\d|5\.0\d|7\.01|8\.01|9\.01)\b(?!\s+(?:of|hereof|below|above)\b)/i);
   // EDGAR HTML often pads defined terms: (the " Company ") -> (the "Company").
   const section = t
     .slice(start, start + 20 + (end > 0 ? end : 12_000))
@@ -88,6 +90,10 @@ export function item101(text: string): string | null {
   // Reverse Morris Trust transaction … Eaton's Vehicle and eMobility business segments" (Dana, whose holders keep 49.9%), not
   // Eaton buying Dana.
   if (/\bReverse Morris Trust\b/i.test(section.slice(0, 3000))) return null;
+  // A closing 8-K's Item 1.01 (its new credit facilities, indentures) is no signing: "On June 16, 2010, Spectrum Brands, Inc.
+  // … completed its previously announced business combination transaction … For more information, see the disclosure in
+  // Item 8.01 below."
+  if (/\bcompleted\s+(?:its|the)\s+previously\s+announced\b/i.test(section.slice(0, 600))) return null;
   return section;
 }
 
@@ -157,6 +163,9 @@ export function definedEntities(s: string): Entity[] {
     if (/^(?:Mergers?|Transactions?|Offer|Closing|Effective Time|(?:Merger |Transaction |Arrangement |Implementation |Combination )?Agreement|Surviving Corporation|Scheme)$/i.test(m[2].trim())) continue;
     // Nor meetings, plans or other paperwork: "… at a special meeting (the "Meeting")", "(the "Equity Plan")".
     if (/^(?:(?:Special |Company )?Meeting|(?:Equity |Incentive |Stock )?Plan|Plan of Conversion|(?:Permitted )?Leakage)$/i.test(m[2].trim())) continue;
+    // Nor a trustee, agent or lender of the company's debt: "Wells Fargo Bank, National Association, as Trustee (the "Trustee")"
+    // in Endo's supplemental indenture of December 2013. (A "Guarantor" is often the buyer's parent: AbbVie for Apogee.)
+    if (/^(?:Trustee|(?:Administrative |Collateral )?Agent|Lenders?|Arrangers?)$/i.test(m[2].trim()) || /,\s*as\s+(?:trustee|agent|lender)\s*$/i.test(name)) continue;
     out.push({ name, nick: m[2].trim(), alias: m[3]?.trim(), index: m0.index! });
   }
   return out;
@@ -179,16 +188,39 @@ export const CONTINGENT = /contingent value right|\bCVRs?\b|milestones?|earn-?ou
  * (CIRCOR). Not a mixed deal's cash leg (Vista Outdoor's "Cash Consideration"), nor a fee ("from $8,000,000 to $12,000,000").
  */
 /** A cut by amendment: "the Merger Consideration payable in the Merger is reduced from $66.00 per share … to $63.75 per share" (Anaplan). */
+/**
+ * Old and new terms set out as lettered lists: "amend the offer price per share … from (A) (i) $5.00 per Common Share, net to
+ * the seller in cash, … plus (ii) one … CVR …, to (B) (i) $4.00 per Common Share, net to the seller in cash" (Lisata). The
+ * cash per share in each; a CVR beside it is no part of the price.
+ */
+function letteredChange(section: string): { from: number; to: number } | null {
+  const P = String.raw`\$\s?(\d{1,4}(?:\.\d{1,4})?)(?![,\d])`;
+  const m = new RegExp(String.raw`\b(?:amend|change|increase|reduce|decrease)[sd]?\s+the\s+(?:offer\s+price|merger\s+consideration|per\s+share\s+(?:merger\s+|offer\s+)?(?:consideration|price))\b(?:[^.]|\.(?=\d)){0,300}?\bfrom\s+\(A\)\s*(?:\(i\)\s*)?${P}\s+per\s+(?:Common\s+|Ordinary\s+)?[Ss]hare\b(?:[^.]|\.(?=\d)){0,600}?\bto\s+\(B\)\s*(?:\(i\)\s*)?${P}\s+per\s+(?:Common\s+|Ordinary\s+)?[Ss]hare\b`, "i").exec(section);
+  return m ? { from: Number(m[1]), to: Number(m[2]) } : null;
+}
+
 export function reducedPrice(section: string): number | null {
+  const lettered = letteredChange(section);
+  if (lettered && lettered.to < lettered.from) return lettered.to;
   const P = String.raw`\$\s?(\d{1,4}(?:\.\d{1,4})?)(?![,\d])`;
   const m = new RegExp(String.raw`\b(?:Offer Price|Per Share Price|per share (?:merger )?consideration|merger consideration|purchase price per share|price per share)\b[^.]{0,120}?\b(?:reduced|decreased|lowered)\s+from\s+${P}(?:[^.]|\.(?=\d)){0,200}?\bto\s+${P}`, "i").exec(section);
   if (m) return Number(m[2]) < Number(m[1]) ? Number(m[2]) : null;
   // The other way round: "agreed to reduce the merger consideration … to $51.75 in cash, without interest, from $61.00" (iRobot).
   const toFrom = new RegExp(String.raw`\breduce\s+the\s+(?:merger\s+consideration|offer\s+price|per\s+share\s+(?:merger\s+)?consideration|purchase\s+price)\b(?:[^.]|\.(?=\d)){0,200}?\bto\s+${P}(?:[^.]|\.(?=\d)){0,60}?\bfrom\s+${P}`, "i").exec(section);
-  return toFrom && Number(toFrom[1]) < Number(toFrom[2]) ? Number(toFrom[1]) : null;
+  if (toFrom) return Number(toFrom[1]) < Number(toFrom[2]) ? Number(toFrom[1]) : null;
+  // With no "from", past a long description of the shares: "agreed to reduce the per share merger consideration to be paid by
+  // Waste Management … for each share of the Company's common stock, par value $0.01 per share, … to $30.30 per share in cash"
+  // (Advanced Disposal, from $33.15). Not a formula ("$68.00 plus …": Black Knight), not a cash leg beside shares.
+  const to = new RegExp(String.raw`\breduce[sd]?\s+the\s+(?:per\s+share\s+)?(?:merger\s+|offer\s+)?(?:consideration|offer\s+price)\b(?:[^.]|\.(?=\d)){0,700}?\bto\s+${P}\s+per\s+(?:[A-Z]\w*\s+)?[Ss]hare\b`, "i").exec(section);
+  if (!to) return null;
+  const at = to.index + to[0].lastIndexOf("$");
+  const end = section.indexOf(to[1], at) + to[1].length;
+  return isCashLeg(section.slice(Math.max(0, at - 320), at), section.slice(end, end + 320)) ? null : Number(to[1]);
 }
 
 export function raisedPrice(section: string): number | null {
+  const lettered = letteredChange(section);
+  if (lettered && lettered.to > lettered.from) return lettered.to;
   const P = String.raw`\$\s?(\d{1,4}(?:\.\d{1,4})?)(?![,\d])`;
   const fromTo = new RegExp(String.raw`\b(?:Offer Price|Per Share Price|per share (?:merger )?consideration|merger consideration|purchase price per share|price per share)\b[^.]{0,200}?\bfrom\s+${P}[^.$]{0,40}?\bto\s+${P}`, "i").exec(section);
   if (fromTo && Number(fromTo[2]) > Number(fromTo[1])) return Number(fromTo[2]);
@@ -198,17 +230,55 @@ export function raisedPrice(section: string): number | null {
   // "increase the cash consideration to be paid by Parent for each ordinary share, par value $1.50 per share, … from $49.00 to $52.00 per Share in cash" (Janus Henderson).
   const cash = new RegExp(String.raw`\bincrease\s+the\s+cash\s+consideration\b(?:[^.]|\.(?=\d)){0,320}?\bfrom\s+${P}\s+to\s+${P}\s+per\s+[Ss]hare\s+in\s+cash\b`).exec(section);
   if (cash && Number(cash[2]) > Number(cash[1])) return Number(cash[2]);
+  // The consideration for each share, past a long description of the shares (a par value's period included): "increases the
+  // consideration to be paid with respect to each share of common stock of Everbridge, par value $0.001 per share, … from
+  // $28.60 per share in cash to $35.00 per share in cash"; with no "from": "The Amendment increases the merger consideration
+  // to be paid by Parent for each share of the Company Common Stock … to $25.00 per share in cash" (Surgery Partners). Not a
+  // cash leg paid beside shares.
+  const each = new RegExp(String.raw`\bincreases?\s+the\s+(?:per\s+share\s+)?(?:merger\s+|offer\s+)?(?:consideration|offer\s+price)\s+(?:to\s+be\s+paid\s+)?(?:by\s+\w+\s+)?(?:with\s+respect\s+to|for|per)\s+(?:each|every)\b(?:[^.]|\.(?=\d)){0,500}?\b(?:from\s+${P}[^.$]{0,40}?\s)?to\s+${P}(?:\s+per\s+(?:[A-Z]\w*\s+)?[Ss]hare)?`, "i").exec(section);
+  if (each) {
+    const [from, to] = [each[1] == null ? null : Number(each[1]), Number(each[2])];
+    const at = each.index + each[0].lastIndexOf("$");
+    const end = section.indexOf(each[2], at) + each[2].length;
+    if ((from == null || to > from) && !isCashLeg(section.slice(Math.max(0, at - 320), at), section.slice(end, end + 320))) return to;
+  }
   const prior = new RegExp(String.raw`\b(?:will|shall)\s+(?:be\s+entitled\s+to\s+)?receive\s+${P}\.\s+Prior\s+to\s[^.]{0,120}?\bconsideration\b[^.]{0,120}?\bwas\s+${P}`, "i").exec(section);
   if (prior && Number(prior[1]) > Number(prior[2])) return Number(prior[1]);
   const terms = /\bUnder the terms of (?:the )?Amendment(?: No\.?\s*\d+)?\b(?:[^.$]|\.(?=\s?\d))*?\bfor\s+\$\s?(\d{1,4}(?:\.\d{1,4})?)\s+per\s+share\b/i.exec(section);
   return terms ? Number(terms[1]) : null;
 }
 
+/**
+ * An amendment's new total: "increases the Base Purchase Price from $1,910,000,000 to $1,960,000,000" (Vista Outdoor, five
+ * times), "the aggregate merger consideration … from $2.1 billion to $2.2 billion". Amounts of a million dollars or more only:
+ * "from $28.60 to $35.00" is a price per share (`raisedPrice`).
+ */
+export function amendedValue(section: string): { from: number; to: number } | null {
+  const A = String.raw`\$\s?(\d{1,3}(?:,\d{3}){2,4}(?:\.\d+)?|\d{1,4}(?:\.\d{1,3})?\s*(?:million|billion))\b`;
+  const m = new RegExp(String.raw`\b(?:increases?|increased|reduces?|reduced|decreases?|decreased|lowers?|raises?|changes?)\s+the\s+(?:aggregate\s+|total\s+)?(?:Base\s+Purchase\s+Price|Purchase\s+Price|(?:Aggregate\s+)?Merger\s+Consideration|Transaction\s+Value|Equity\s+Value)\s+(?:payable\s+)?from\s+${A}\s+to\s+${A}`, "i").exec(section);
+  if (!m) return null;
+  const usd = (s: string) => {
+    const u = /\b(million|billion)\b/i.exec(s)?.[1].toLowerCase();
+    const n = Number(s.replace(/[^\d.]/g, ""));
+    return Math.round(n * (u === "billion" ? 1e9 : u === "million" ? 1e6 : 1));
+  };
+  const [from, to] = [usd(m[1]), usd(m[2])];
+  return from >= 1e6 && to >= 1e6 && to / from >= 0.5 && to / from <= 2 && to !== from ? { from, to } : null;
+}
+
+/**
+ * An amendment that changes the price per share, in words: "agreed to reduce the per share merger consideration" (Black
+ * Knight), "increases the merger consideration". Not a mixed deal's cash leg ("increases the Cash Consideration from $12.90 to
+ * $16.00": Vista Outdoor, whose holders also get Revelyst shares) nor a fee.
+ */
+const CHANGES_PRICE = /\b(?:increase|reduce|decrease|lower|raise|amend|change)(?:s|d)?\s+the\s+(?:per\s+share\s+(?:merger\s+|offer\s+)?consideration|(?:merger|offer)\s+consideration|offer\s+price|per\s+share\s+price)\b/i;
+
 export function extractMergerPrice(s: string): number | null {
   const found: { v: number; at: number }[] = [];
   const patterns = [
-    // (An MLP's unit too: "the right to receive $15.85 per Public Common Unit in cash", Shell Midstream.)
-    /(?:right|entitled) to receive(?:[^$;.]{0,80}?)\$\s?(\d{1,4}(?:\.\d{1,4})?)\s*(?:in cash|per share|per (?:Public |Outstanding )?(?:Common )?Unit\b|,? without interest|\(the)/gi,
+    // (An MLP's unit too: "the right to receive $15.85 per Public Common Unit in cash", Shell Midstream; and a share named
+    // by its class: "the right to receive $56.00 per Common Share in cash", FBL Financial.)
+    /(?:right|entitled) to receive(?:[^$;.]{0,80}?)\$\s?(\d{1,4}(?:\.\d{1,4})?)\s*(?:in cash|per share|per (?:Public |Outstanding )?(?:Common )?Unit\b|per (?:Common |Ordinary )Share\b|,? without interest|\(the)/gi,
     // "for (i) $8.50 per Share, net to the seller in cash", "for a purchase price of $95.00 per share, net to the holders
     // thereof in cash" (Cerner)
     // ("at a price of $3.15 per share, or as otherwise adjusted pursuant to the Merger Agreement (the "Offer Price"), net to the seller": Crown Electrokinetics.)
@@ -262,6 +332,24 @@ export function withItem101Price(parsed: ParsedPress | null, text: string): Pars
   const whole = section ? /\b(?:transaction|consideration)\s+(?:is\s+)?valued\s+at\s+(?:approximately\s+)?\$\s?(\d{1,4}(?:\.\d{1,4})?)\s+per\s+(?:[A-Z][\w&.'’-]*\s+){0,3}(?:common\s+)?share\b/.exec(flatten(text)) : null;
   const price = whole ? Number(whole[1]) : section ? extractMergerPrice(section) : null;
   return price == null ? parsed : { ...parsed, pricePerShare: price };
+}
+
+/**
+ * A document found by a release search: read as a release, unless it is an 8-K's own text filed again (a 425 or DEFA14A
+ * wrapping the 8-K), whose "headline" is an Item heading, whose Item 1.01 only restates an earlier merger ("As previously
+ * announced, on May 4, 2022, Black Knight … entered into an Agreement and Plan of Merger") and names another buyer than the
+ * release reading found: then the 8-K channel's reading. Black Knight's 425 of July 17 2023, on selling its Optimal Blue
+ * division at ICE's request, read as Constellation Software buying Black Knight. Otherwise the release reading stands with its
+ * advisers and figures: a signing 8-K names the buyer's subsidiary (Prysmian's "… Systems USA, LLC" for Atkore, "Sun
+ * Pharmaceutical Holdings USA" for Organon), Netflix / WBD and Abbott / Exact Sciences agree.
+ */
+export function parseReleaseDoc(text: string, ctx: PressContext): ParsedPress | null {
+  const parsed = withItem101Price(parsePressRelease(text, ctx), text);
+  if (!parsed || !/^\s*Item\s*\d{1,2}\.\d{2}\b/i.test(parsed.headline)) return parsed;
+  if (!/\bAs previously (?:announced|reported|disclosed)\b/i.test(item101(text)?.slice(0, 400) ?? "")) return parsed;
+  const item = parseMergerItem(text, ctx);
+  if (!item || isPlaceholderBuyer(item.acquirer.name) || isPlaceholderBuyer(parsed.acquirer.name) || sameCompany(item.acquirer.name, parsed.acquirer.name)) return parsed;
+  return item;
 }
 
 /**
@@ -419,7 +507,7 @@ export function ownReleaseDay(text: string, fileDate: string): string | undefine
  * Purchase Agreement, Rallybio's concurrent financing, Hecla's silver stream, Turnstone's asset sale. A wrong value also
  * stops the search for the real one in the release. (Not an implied value "before giving effect to" a placement: Ambros.)
  */
-const SIDE_MATTER = /\bwill\s+hold\b[^.]{0,80}\bbusiness\b|\bconcurrent\s+(?:financing|investment|private\s+placement)\b|\bprivate\s+placements?\b|\bdebt\s+(?:financing|commitment)\b|\bbackstop\s+(?:agreement|shares)\b|\btransferred\s+assets\b|\basset\s+purchase\s+agreement\b|\b(?:additional|exchangeable|convertible)\s+(?:[A-Z]\w+\s+){0,2}notes\b|\bstream(?:ing)?\b|\bpreferred\s+(?:stock|shares?)\b|\bpurchase\s+and\s+sale\s+agreement\b|\bland\s+purchase\b|\bletter\s+of\s+intent\b|\basset\s+sale\b|\bsubscri(?:bed\s+to\s+purchase|ption\s+agreement)\b/i;
+const SIDE_MATTER = /\bwill\s+hold\b[^.]{0,80}\bbusiness\b|\bconcurrent\s+(?:financing|investment|private\s+placement)\b|\bprivate\s+placements?\b|\bdebt\s+(?:financing|commitment)\b|\bbackstop\s+(?:agreement|shares)\b|\btransferred\s+assets\b|\basset\s+purchase\s+agreement\b|\b(?:additional|exchangeable|convertible)\s+(?:[A-Z]\w+\s+){0,2}notes\b|\bstream(?:ing)?\b|\bpreferred\s+(?:stock|shares?)\b|\bpurchase\s+and\s+sale\s+agreement\b|\bland\s+purchase\b|\bletter\s+of\s+intent\b|\basset\s+sale\b|\bsubscri(?:bed\s+to\s+purchase|ption\s+agreement)\b|\bLetter\s+Agreement\b|\bcapped\s+at\b/i;
 export const withoutSideMatters = (section: string) =>
   section
     .split(/(?<!\b(?:Inc|Corp|Co|Ltd|L\.P|U\.S|No))\.\s+(?=[A-Z])/)
@@ -589,6 +677,10 @@ export function parseMergerItem(rawText: string, ctx: PressContext): ParsedPress
       }
     }
   }
+  // The company's own new holding company is no buyer: "Sportwell Limited, a company incorporated in Ireland ("New Endo")",
+  // whose shares Endo's holders take one for one while New Endo buys Paladin (an inversion, not a sale of Endo).
+  const renewed = buyer && /^New\s+\S/i.test(buyer.nick) ? buyer.nick.replace(/^New\s+/i, "") : null;
+  if (renewed && (renewed.toLowerCase() === targetEntity?.nick.toLowerCase() || sameCompany(renewed, targetName))) return null;
   // (Not by a shared first word when the buyer is the filer: First Internet Bancorp, First Century Bancorp; nor when
   // both are defined apart, the buyer as Parent: Shell USA, Inc. and Shell Midstream Partners, L.P.)
   const definedApart = acquirerName === buyer.name && BUYER_NICKS.includes(buyer.nick) && targetEntity != null && targetEntity !== buyer;
@@ -617,13 +709,18 @@ export function parseMergerItem(rawText: string, ctx: PressContext): ParsedPress
   const announcedOn = signedOn ? statedRelease(text, signedOn) : null;
   const consideration: Consideration | null = extractConsideration(section.slice(0, 5000));
   const value = extractValue(withoutSideMatters(section), { agreement: true });
+  // (An agreement restated in full is an amendment too: Everbridge's, "from $28.60 per share in cash to $35.00".)
+  const restated = /\bamends and restates the Agreement and Plan of Merger\b|\bAmended and Restated (?:Agreement and Plan of Merger|Merger Agreement)\b/i.test(section.slice(0, 2500));
+  const price = (amendment || restated ? (reducedPrice(section) ?? raisedPrice(section)) : null) ?? extractMergerPrice(section);
   return {
     kind,
     headline: `${acquirerName} to acquire ${targetName} (8-K Item 1.01)`,
     acquirer: { name: acquirerName, ticker: null, exchange: null },
     target: { name: targetName, ticker: null, exchange: null },
-    pricePerShare: (amendment ? (reducedPrice(section) ?? raisedPrice(section)) : null) ?? extractMergerPrice(section),
-    ...((amendment && reducedPrice(section) != null) || /\bamends and restates the Agreement and Plan of Merger\b|\bAmended and Restated (?:Agreement and Plan of Merger|Merger Agreement)\b/i.test(section.slice(0, 2500)) ? { priceCut: true } : {}),
+    pricePerShare: price,
+    ...((amendment && reducedPrice(section) != null) || restated ? { priceCut: true } : {}),
+    ...((amendment || restated) && price == null && CHANGES_PRICE.test(section) ? { priceChanged: true } : {}),
+    ...((amendment || restated) && amendedValue(section) ? { valueChange: amendedValue(section)! } : {}),
     premiumPct: null,
     valueUsd: value?.usd ?? null,
     valueKind: value?.kind ?? null,

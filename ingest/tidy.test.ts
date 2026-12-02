@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { completedAround, isSigningFor, listedOn, provablyUnlistedOn, registrantMatches, takenOverAround } from "./deals";
+import { completedAround, isSigningFor, linkedByLaterName, listedOn, provablyUnlistedOn, registrantMatches, takenOverAround } from "./deals";
 import { nameOn } from "./edgar";
-import { correctKnownClosing, junkReason, mergeSplitRecords, oneDeal, putReleaseFirst, reversedCopies, sanitizeDeal, SPAC_NAME, tidyDeals } from "./tidy";
+import { correctKnownClosing, giveUpWinnersFigures, junkReason, mergeSplitRecords, oneDeal, putReleaseFirst, reversedCopies, sanitizeDeal, SPAC_NAME, tidyDeals } from "./tidy";
 import type { StoredDeal } from "./store";
 
 describe("putReleaseFirst", () => {
@@ -131,6 +131,9 @@ describe("junkReason", () => {
 
   it("drops a national bank subsidiary as the buyer", () => {
     expect(junkReason(deal({ acquirer: { name: "Citibank, N.A.", ticker: null, cik: null } }))).toMatch(/lender/);
+    // Spelled out, as an indenture's trustee is named (a PNM Resources 8-K).
+    expect(junkReason(deal({ acquirer: { name: "Wells Fargo Bank, National Association", ticker: null, cik: null } }))).toMatch(/lender/);
+    expect(junkReason(deal({ acquirer: { name: "National Association of Realtors Holdings", ticker: null, cik: null } }))).toBeNull();
   });
 
   it("drops a private purchase by a SPAC-named buyer whatever its industry", () => {
@@ -386,6 +389,31 @@ describe("tidyDeals", () => {
     expect(mks).toMatchObject({ termsCheckedAt: "2026-11-06", terms: { targetFeeUsd: 217.6e6 } });
   });
 
+  it("a topped deal gives up a price and premium filled from the winner's proxy, not its own release's (Lumentum, MKS: II-VI's $281.21)", () => {
+    const coherent = { name: "Coherent Inc", ticker: "COHR", cik: "21510" };
+    const iiVi = deal({ id: "21510-2021-02-12", acquirer: { name: "II-VI Inc", ticker: "IIVI", cik: "820318" }, target: coherent, announcedDate: "2021-02-12", status: "Closed", statusDate: "2022-07-01", pricePerShare: 281.21, proxyPriceOn: "2021-05-06" });
+    const lumentum = deal({ id: "21510-2021-01-19", acquirer: { name: "Lumentum Holdings Inc", ticker: "LITE", cik: "1633978" }, target: coherent, announcedDate: "2021-01-19", status: "Pending", pricePerShare: 281.21, proxyPriceOn: "2021-05-06", valueUsd: 6.8e9, valueImplied: true, premiumPct: 49 });
+    const mks = deal({ id: "21510-2021-02-08", acquirer: { name: "MKS Instruments Inc", ticker: "MKSI", cik: "1049502" }, target: coherent, announcedDate: "2021-02-08", status: "Pending", pricePerShare: 281.21, proxyPriceOn: "2021-05-06", premiumPct: 16, proxyPremiumOn: "2021-05-06" });
+    tidyDeals([lumentum, mks, iiVi]);
+    expect(lumentum).toMatchObject({ status: "Terminated", pricePerShare: null, valueUsd: null, premiumPct: 49 });
+    expect(mks).toMatchObject({ status: "Terminated", pricePerShare: null, premiumPct: null });
+    expect(iiVi.pricePerShare).toBe(281.21);
+    // A figure from a proxy filed before the rival came stays.
+    const own = deal({ target: coherent, announcedDate: "2021-01-19", status: "Terminated", statusDate: "2021-03-25", pricePerShare: 260, proxyPriceOn: "2021-02-01" });
+    giveUpWinnersFigures(own, "2021-02-08");
+    expect(own.pricePerShare).toBe(260);
+  });
+
+  it("a topped deal gives up the buyer's banks it read from the winner's agreement (Lumentum, MKS: II-VI's Allen & Company and J.P. Morgan)", () => {
+    const coherent = { name: "Coherent Inc", ticker: "COHR", cik: "21510" };
+    const banks = () => ({ acquirer: ["Allen & Company", "JPMorgan"], target: ["BofA Securities", "Credit Suisse"], targetCik: "21510" });
+    const iiVi = deal({ id: "21510-2021-02-12", acquirer: { name: "II-VI Inc", ticker: "IIVI", cik: "820318" }, target: coherent, announcedDate: "2021-02-12", status: "Closed", statusDate: "2022-07-01", acquirerAdvisors: ["Allen & Company", "JPMorgan"], targetAdvisors: ["BofA Securities", "Credit Suisse"], agreementBanks: banks() });
+    const lumentum = deal({ id: "21510-2021-01-19", acquirer: { name: "Lumentum Holdings Inc", ticker: "LITE", cik: "1633978" }, target: coherent, announcedDate: "2021-01-19", status: "Terminated", statusDate: "2021-03-25", acquirerAdvisors: ["Deutsche Bank", "Allen & Company", "JPMorgan"], targetAdvisors: ["BofA Securities", "Credit Suisse"], agreementBanks: banks() });
+    tidyDeals([lumentum, iiVi]);
+    expect(lumentum).toMatchObject({ acquirerAdvisors: ["Deutsche Bank"], targetAdvisors: ["BofA Securities", "Credit Suisse"], agreementBanks: null });
+    expect(iiVi.acquirerAdvisors).toEqual(["Allen & Company", "JPMorgan"]);
+  });
+
   it("a bank that is the buyer itself moves off the target, and self-advice stays credited (TriState, GreenSky)", () => {
     const tri = deal({ acquirer: { name: "Raymond James", ticker: null, cik: null }, targetAdvisors: ["Stephens", "Raymond James"], acquirerAdvisors: [] });
     sanitizeDeal(tri);
@@ -448,6 +476,17 @@ describe("listing and role checks", () => {
     // A heavy filer whose index doesn't reach back that far: unknown, so not "unlisted".
     const heavy = { filings: { ...filings([["10-Q", "2026-08-01"], ["424B2", "2025-01-01"]]), files: [{ name: "older.json", filingFrom: "2019-01-01", filingTo: "2024-12-31" }] } };
     expect(provablyUnlistedOn(heavy as never, "2022-09-15")).toBe(false);
+  });
+
+  it("linkedByLaterName: a buyer reached through a name another registrant took later (Rofin-Sinar's Coherent, Inc. → II-VI)", () => {
+    const iiVi = { name: "Coherent Corp.", formerNames: [{ name: "II-VI INC", from: "1994-01-01T00:00:00.000Z", to: "2022-09-08T00:00:00.000Z" }], filings: filings([["10-K", "2026-08-15"], ["10-K", "2016-08-20"], ["10-Q", "2016-02-05"]]) };
+    expect(linkedByLaterName("Coherent, Inc.", iiVi, "2016-03-17")).toBe(true);
+    // Its own deals then, under its name then, and today's.
+    expect(linkedByLaterName("II-VI Incorporated", iiVi, "2021-03-25")).toBe(false);
+    expect(linkedByLaterName("Coherent Corp.", iiVi, "2024-01-10")).toBe(false);
+    // A registrant renamed since, under the name it had then (Facebook / Meta).
+    const meta = { name: "Meta Platforms, Inc.", formerNames: [{ name: "FACEBOOK INC", from: "2012-01-01T00:00:00.000Z", to: "2021-10-28T00:00:00.000Z" }], filings: filings([["10-K", "2026-02-01"], ["10-Q", "2019-10-30"]]) };
+    expect(linkedByLaterName("Facebook, Inc.", meta, "2019-12-01")).toBe(false);
   });
 
   it("takenOverAround: the registrant filed takeover forms around the deal date", () => {

@@ -3,7 +3,7 @@
  * Chatham topped it on December 14 through a shell ("Chatham Delta Parent, Inc."), and Chatham closed in February.
  */
 import { describe, expect, it } from "vitest";
-import { applyParsed } from "./deals";
+import { applyAmendment, applyParsed } from "./deals";
 import type { FtsHit } from "./edgar";
 import type { ParsedPress } from "./parse/press";
 import type { State } from "./store";
@@ -265,11 +265,16 @@ describe("a raised offer", () => {
     expect(state.deals[0]).toMatchObject({ pricePerShare: 22.5, valueUsd: null, premiumPct: null });
   });
 
-  it("stands when its signing, older, is read after it (Pluralsight: March's $22.50, then December's $20.26 from the backstop)", () => {
+  it("read before its signing makes no record of its own; the signing does, and takes the raise after (Pluralsight)", () => {
+    // March's $22.50 first, December's $20.26 from the backstop; the target's amendment 8-K is read again in enrichment
+    // (`readAmendments`). Cisco / Acacia's January 2021 amendment had made a second record of a July 2019 deal.
     const state = emptyState();
-    applyParsed(state, parsed("announcement", "Atlas Holdings LLC", { amended: true, pricePerShare: 22.5 }), hit("2021-03-08", "0001-21-2"), target, unlisted, false);
+    const raise = parsed("announcement", "Atlas Holdings LLC", { amended: true, pricePerShare: 22.5 });
+    expect(applyParsed(state, raise, hit("2021-03-08", "0001-21-2"), target, unlisted, false)).toBeNull();
+    expect(state.deals).toHaveLength(0);
     applyParsed(state, parsed("announcement", "Atlas Holdings LLC", { pricePerShare: 20.26, valueUsd: 3_500_000_000, valueKind: "transaction" }), hit("2020-12-14", "0001-20-1"), target, unlisted, false);
-    expect(state.deals[0]).toMatchObject({ pricePerShare: 22.5, announcedDate: "2020-12-14" });
+    expect(applyAmendment(state.deals[0], raise, "2021-03-08")).toBe(true);
+    expect(state.deals[0]).toMatchObject({ pricePerShare: 22.5, announcedDate: "2020-12-14", valueUsd: null, termsAmended: true, termsAmendedOn: "2021-03-08" });
   });
 
   it("through a restated agreement under the same shell (Squarespace $44 to $46.50)", () => {
@@ -335,5 +340,41 @@ describe("a later filing naming only a shell", () => {
     const state = withAtlas();
     applyParsed(state, parsed("announcement", "Atlas River Parent Inc."), hit("2021-12-20", "0001-21-2"), target, unlisted, false);
     expect(state.deals.map((d) => d.acquirer.name)).toEqual(["Atlas Holdings LLC"]);
+  });
+});
+
+describe("amended terms (applyAmendment)", () => {
+  const deal = (over: Record<string, unknown>) => {
+    const state = emptyState();
+    applyParsed(state, parsed("announcement", "Intercontinental Exchange, Inc.", { pricePerShare: 85, premiumPct: 33, valueUsd: 16_000_000_000, valueKind: "enterprise", consideration: "Mixed", ...over }), hit("2022-05-04", "0001-22-1"), target, unlisted, false);
+    return state.deals[0];
+  };
+
+  it("blanks a price the amendment moved without stating (Black Knight's formula: $68.00 plus 0.0682 ICE shares)", () => {
+    const d = deal({});
+    expect(applyAmendment(d, parsed("update", "Intercontinental Exchange, Inc.", { amended: true, priceChanged: true }), "2023-03-07")).toBe(true);
+    expect(d).toMatchObject({ pricePerShare: null, premiumPct: null, valueUsd: null, termsAmended: true, termsAmendedOn: "2023-03-07" });
+  });
+
+  it("takes the cut its release states, when read as one (Black Knight $85 to $75)", () => {
+    const d = deal({});
+    expect(applyAmendment(d, parsed("update", "Intercontinental Exchange, Inc.", { amended: true, pricePerShare: 75, priceCut: true }), "2023-03-07")).toBe(true);
+    expect(d).toMatchObject({ pricePerShare: 75, premiumPct: null, valueUsd: null });
+  });
+
+  it("follows a total changed from the stored value, in order (Vista Outdoor's base purchase price)", () => {
+    const d = deal({ pricePerShare: null, valueUsd: 1_910_000_000, valueKind: "transaction" });
+    const step = (from: number, to: number) => applyAmendment(d, parsed("update", "Intercontinental Exchange, Inc.", { amended: true, valueChange: { from, to } }), "2024-05-28");
+    expect(step(1_910_000_000, 1_960_000_000)).toBe(true);
+    expect(step(2_100_000_000, 2_150_000_000)).toBe(false); // a later step read first: not this value's
+    expect(step(1_960_000_000, 2_000_000_000)).toBe(true);
+    expect(d.valueUsd).toBe(2_000_000_000);
+  });
+
+  it("does nothing for an amendment that states no change (an extension, a ticking fee)", () => {
+    const d = deal({});
+    expect(applyAmendment(d, parsed("update", "Intercontinental Exchange, Inc.", { amended: true }), "2023-03-07")).toBe(false);
+    expect(d).toMatchObject({ pricePerShare: 85, valueUsd: 16_000_000_000 });
+    expect(d.termsAmended).toBeUndefined();
   });
 });

@@ -26,7 +26,7 @@ import {
   type Submissions,
 } from "./edgar";
 import { computeMultiples, FINANCIALS_VERSION, getTargetFinancials } from "./financials";
-import { definedEntities, item101, ownReleaseDay, parseMergerItem, saysMergerTerminated, withItem101Price, withoutSideMatters } from "./parse/eightk";
+import { definedEntities, item101, ownReleaseDay, parseMergerItem, parseReleaseDoc, saysMergerTerminated, withoutSideMatters } from "./parse/eightk";
 import { buyerTheShellIsNamedFor, namesTheShell, sponsorFromText } from "./parse/sponsor";
 import { combineTerms, parseDealTerms, parseProxyTerms, TERMS_PARSER_VERSION } from "./parse/terms";
 import { FAIRNESS_PARSER_VERSION, parseFairness } from "./parse/fairness";
@@ -597,6 +597,105 @@ function offWeekend(day: string): string {
   return new Date(t).toISOString().slice(0, 10);
 }
 
+/**
+ * Amended terms from this deal's own buyer (the caller checks that). The final signed price is the deal's, as a banker quotes
+ * it, not the first (Gray / Meredith $14.51 to $16.99, GSE $4.10 to $4.60, At Home $36 to $37, Everbridge $28.60 to $35.00,
+ * FBL $56 to $61, Surgery Partners $23.50 to $25.00; a cut too, when the document says so: Anaplan, Black Knight). Its value
+ * goes with it: stated here, or worked out from the new price, never the first price's. A price that moved to an amount the
+ * amendment doesn't state is blank, not the old one; and a total changed "from $A to $B" follows when A is the stored value
+ * (Vista Outdoor's base purchase price, $1.91 billion to $2.225 billion over six amendments). True when the deal changed.
+ */
+export function applyAmendment(deal: StoredDeal, parsed: ParsedPress, fileDate: string): boolean {
+  if (!parsed.amended) return false;
+  const [now, was, valueWas] = [parsed.pricePerShare, deal.pricePerShare, deal.valueUsd];
+  let changed = false;
+  if (now != null && was != null && ((now > was * 1.001 && now <= was * 1.6) || (parsed.priceCut && now < was && now >= was * 0.4))) {
+    deal.pricePerShare = now;
+    deal.premiumPct = parsed.premiumPct ?? null;
+    deal.valueUsd = parsed.valueUsd ?? null;
+    deal.valueKind = parsed.valueUsd != null ? parsed.valueKind : null;
+    changed = true;
+  } else if (now == null && parsed.priceChanged && was != null) {
+    deal.pricePerShare = deal.premiumPct = deal.valueUsd = null;
+    deal.valueKind = null;
+    changed = true;
+  }
+  const v = parsed.valueChange;
+  if (v && valueWas != null && Math.abs(valueWas - v.from) <= v.from * 0.01) {
+    deal.valueUsd = v.to;
+    deal.valueKind ??= "transaction";
+    changed = true;
+  }
+  if (!changed) return false;
+  delete deal.valueImplied;
+  delete deal.proxyPriceOn;
+  delete deal.proxyPremiumOn;
+  if (deal.valueUsd == null) deal.valueCheck = VALUE_CHECK_VERSION;
+  deal.financialsCheckedAt = null;
+  deal.termsAmended = true;
+  deal.termsAmendedOn = fileDate;
+  return true;
+}
+
+/**
+ * Amendments the searches never surface: Everbridge's raise to $35.00 ("Merger Sub will merge with and into Everbridge", no
+ * "the Company"), Black Knight's cut, Vista Outdoor's six. The target's 8-Ks with Item 1.01 (and no 2.01) after the deal's
+ * first document and before its closing, oldest first, each read once per deal (`amend1:` keys) and only when the deal is
+ * read anyway (new or rebuilt, or open), so no closed deal is re-read for it. All of them, sources too: a chain of changes
+ * "from $A to $B" applies only in order. A price moved by a formula the 8-K doesn't total (Black Knight's "$68.00 plus …
+ * 0.0682 multiplied by …") is read from the filing's release ("Amended transaction terms value Black Knight at $75 per
+ * share"); without one it goes blank. True when the deal changed.
+ */
+export async function readAmendments(deal: StoredDeal, sub: Submissions, seen: Set<string>): Promise<boolean> {
+  if (deal.status === "Terminated" || !deal.target.cik) return false;
+  const first = deal.filings[0]?.filedDate ?? deal.announcedDate;
+  const end = deal.status === "Closed" ? (deal.statusDate ?? shiftDate(first, 3 * 365)) : shiftDate(first, 3 * 365);
+  const rows = (await filingsUntil(sub, first))
+    .filter((f) => /^8-K$/.test(f.form) && /\b1\.01\b/.test(f.items) && !/\b2\.01\b/.test(f.items) && f.date > first && f.date < end)
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .slice(0, 12);
+  let changed = false;
+  // The buyer's own first word, to find it among the parties when the 8-K lists another first (Vista Outdoor's name Revelyst,
+  // the spun-off half, before CZECHOSLOVAK GROUP).
+  const word = normalizeName(deal.acquirer.name).split(" ")[0];
+  const namesBuyer = (section: string) => word.length >= 4 && new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(section.slice(0, 3000));
+  for (const f of rows) {
+    const key = `amend1:${deal.id}:${f.adsh}`;
+    if (seen.has(key)) continue;
+    let parsed: ParsedPress | null;
+    let text: string;
+    try {
+      text = htmlToText(await getText(archiveUrl(sub.cik, f.adsh, f.primaryDocument)));
+      parsed = parseMergerItem(text, { filerName: deal.target.name, filerTickers: [] });
+    } catch (err) {
+      if (err instanceof NotFoundError) seen.add(key);
+      continue; // read again next run
+    }
+    seen.add(key);
+    if (!parsed?.amended) continue;
+    if (!isPlaceholderBuyer(parsed.acquirer.name) && !sameCompany(parsed.acquirer.name, deal.acquirer.name) && !isTickerOf(parsed.acquirer.name, deal.acquirer) && !namesBuyer(item101(text) ?? "")) continue;
+    if (parsed.pricePerShare == null && parsed.priceChanged) {
+      try {
+        for (const file of (await filingDocuments(sub.cik, f.adsh)).filter((n) => /ex-?99|dex99/i.test(n) && /\.html?$/i.test(n)).slice(0, 2)) {
+          const price = extractPrice(htmlToText(await getText(archiveUrl(sub.cik, f.adsh, file))));
+          if (price != null) {
+            parsed = { ...parsed, pricePerShare: price, priceChanged: undefined, priceCut: true };
+            break;
+          }
+        }
+      } catch {
+        // No release to read: the price goes blank below.
+      }
+    }
+    if (applyAmendment(deal, parsed, f.date)) {
+      changed = true;
+      const src = `${f.adsh}:${f.primaryDocument}`;
+      if (!deal.sources.includes(src)) deal.sources.push(src);
+    }
+  }
+  return changed;
+}
+
 export function applyParsed(state: State, parsed: ParsedPress, hit: FtsHit, target: Resolved, acquirer: Resolved, isPrivate: boolean): StoredDeal | null {
   const daysApart = (a: string, b: string) => Math.abs(Date.parse(a) - Date.parse(b)) / 86_400_000;
   // Private targets have no CIK: they are matched by name (and buyer below), within two years. A looser name match
@@ -668,6 +767,10 @@ export function applyParsed(state: State, parsed: ParsedPress, hit: FtsHit, targ
     // Updates about deals announced before our window can't create a deal (we'd get the date wrong).
     // Private deals are often signed and closed at once ("Acme has acquired Widget"): a completion creates them.
     if (parsed.kind !== "announcement" && !(isPrivate && parsed.kind === "completion")) return null;
+    // Nor can amended terms: Cisco and Acacia's January 2021 "Amended Merger Agreement" release (Cisco to pay $115 instead of
+    // $70) made a second record of the July 2019 deal, dated at the amendment, and counted it in 2021's volume. A deal whose
+    // own announcement was missed comes back through the backstop, which reads its signing 8-K.
+    if (parsed.amended) return null;
     // Ids are unique: two rival buyers for one target can announce the same day (they stay separate deals), and a
     // repeated id made a Supabase save fail mid-rebuild ("ON CONFLICT DO UPDATE command cannot affect row a second time").
     const baseId = isPrivate ? `p-${normalizeName(parsed.target.name).replace(/\s+/g, "-")}-${hit.fileDate}` : `${target.cik}-${hit.fileDate}`;
@@ -734,26 +837,7 @@ export function applyParsed(state: State, parsed: ParsedPress, hit: FtsHit, targ
       deal.financialsCheckedAt = null;
     }
   }
-  // A raised offer from this buyer: the final signed price is the deal's, as a banker quotes it, not the first (Gray / Meredith
-  // $14.51 to $16.99, GSE $4.10 to $4.60, At Home $36 to $37). Its value goes with it: stated here, or worked out from the
-  // new price, never the first price's.
-  if (
-    parsed.amended &&
-    parsed.pricePerShare != null &&
-    deal.pricePerShare != null &&
-    ((parsed.pricePerShare > deal.pricePerShare * 1.001 && parsed.pricePerShare <= deal.pricePerShare * 1.6) || (parsed.priceCut && parsed.pricePerShare < deal.pricePerShare && parsed.pricePerShare >= deal.pricePerShare * 0.4)) &&
-    (sameBuyerAs(deal) || isPlaceholderBuyer(parsed.acquirer.name))
-  ) {
-    deal.pricePerShare = parsed.pricePerShare;
-    deal.premiumPct = parsed.premiumPct ?? null;
-    deal.valueUsd = parsed.valueUsd ?? null;
-    deal.valueKind = parsed.valueUsd != null ? parsed.valueKind : null;
-    delete deal.valueImplied;
-    if (deal.valueUsd == null) deal.valueCheck = VALUE_CHECK_VERSION;
-    deal.financialsCheckedAt = null;
-    deal.termsAmended = true;
-    deal.termsAmendedOn = hit.fileDate;
-  }
+  if (parsed.amended && (sameBuyerAs(deal) || isPlaceholderBuyer(parsed.acquirer.name))) applyAmendment(deal, parsed, hit.fileDate);
   // A signing doesn't move a date a release gave (Friday's signing, Monday's release, Wednesday's 8-K), and a release's
   // date replaces a signing's.
   if (earlier && (!fromSigning || reallyFirst || deal.dateIsSigning)) {
@@ -908,6 +992,43 @@ const proxyWanted = (d: StoredDeal) =>
   (!d.proxyCheckedAt || d.proxyParser !== PROXY_PARSER_VERSION);
 /** A terminated deal that came back files a new merger proxy or tender document (originals only). */
 const REVIVAL_FORMS = /^(PREM14A|DEFM14A|PREM14C|DEFM14C|SC 14D9|SC14D9|SC TO-T|SC 13E3)$/;
+
+/**
+ * Whether a terminated deal came back: a new merger proxy or tender within a year (`revivals`, oldest first), unless the merger
+ * agreements signed in between are only with other buyers, whose proxy it then is. Time Warner Cable ended Comcast's
+ * agreement on April 24 2015 and signed with Charter in May; Charter's proxy and 2016 closing had made Comcast's deal
+ * "Closed". Kansas City Southern ended CP's agreement in May 2021, signed with CN, then with CP again in September: CP's deal
+ * comes back. An agreement whose buyer can't be read counts by its Item 1.01 naming this buyer or not; with no signing read
+ * (none filed, or unreadable), the deal comes back as before.
+ */
+export async function revivedAfter(sub: Submissions, after: { form: string; date: string; items: string; adsh: string; primaryDocument: string }[], ended: string, revivals: { date: string }[], deal: StoredDeal): Promise<boolean> {
+  if (!revivals.length) return false;
+  if (isPlaceholderBuyer(deal.acquirer.name)) return true;
+  const last = revivals[revivals.length - 1].date;
+  const signings = after.filter((g) => /^8-K$/.test(g.form) && /\b1\.01\b/.test(g.items) && g.date > ended && g.date <= last).slice(0, 4);
+  const word = normalizeName(deal.acquirer.name).split(" ")[0];
+  let other = false;
+  for (const g of signings) {
+    try {
+      const text = htmlToText(await getTextHead(archiveUrl(sub.cik, g.adsh, g.primaryDocument), 300_000));
+      const p = parseMergerItem(text, { filerName: deal.target.name, filerTickers: [] });
+      if (p && p.kind === "announcement" && !isPlaceholderBuyer(p.acquirer.name)) {
+        if (sameCompany(p.acquirer.name, deal.acquirer.name) || isTickerOf(p.acquirer.name, deal.acquirer)) return true;
+        other = true;
+        continue;
+      }
+      const flat = flatten(text);
+      const at = flat.search(/Item\s*1\.01/i);
+      const section = at >= 0 ? flat.slice(at, at + 5000) : "";
+      if (!/Agreement and Plan of Merger|Merger Agreement|Transaction Agreement|Arrangement Agreement/i.test(section)) continue;
+      if (word.length >= 3 && new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(section)) return true;
+      other = true;
+    } catch {
+      // Unreadable: no evidence either way.
+    }
+  }
+  return !other;
+}
 
 /**
  * Bump to look again for the sponsor behind deals whose buyer is still an acquisition vehicle.
@@ -1763,7 +1884,8 @@ export async function enrichDeal(deal: StoredDeal, sub: Submissions | null, toda
       // A revival comes within a year (CP and KCS signed again four months on); a proxy years later is another deal
       // (Sphere 3D's 2026 merger proxy kept its 2022 termination with Gryphon "Pending").
       for (const f of ends.slice(0, 3)) {
-        if (after.some((g) => REVIVAL_FORMS.test(g.form) && g.date > f.date && g.date <= shiftDate(f.date, 365) && (!closedOn || g.date < closedOn))) continue;
+        const revivals = after.filter((g) => REVIVAL_FORMS.test(g.form) && g.date > f.date && g.date <= shiftDate(f.date, 365) && (!closedOn || g.date < closedOn));
+        if (await revivedAfter(sub, after, f.date, revivals, deal)) continue;
         if (await isMergerTermination(sub.cik, f.adsh, f.primaryDocument)) {
           terminated = f;
           break;
@@ -1796,7 +1918,10 @@ export async function enrichDeal(deal: StoredDeal, sub: Submissions | null, toda
       try {
         const text = htmlToText(await getTextHead(archiveUrl(sub.cik, proxy.adsh, proxy.primaryDocument), 900_000));
         const p = parseMergerProxy(text, deal.target.name, deal.acquirer);
-        if (proxyStatesCurrentPrice(deal, proxy.date)) deal.premiumPct ??= p.premiumPct;
+        if (proxyStatesCurrentPrice(deal, proxy.date) && deal.premiumPct == null && p.premiumPct != null) {
+          deal.premiumPct = p.premiumPct;
+          deal.proxyPremiumOn = proxy.date;
+        }
         moveBuyerOffTarget(deal);
         // (Not a bank the release gave the buyer: "Parent engaged XMS Capital Partners" in Ultralife's 14D-9. Then "a bank advises one side" took it off the buyer.)
         if (!deal.targetAdvisors.length) deal.targetAdvisors = p.targetAdvisors.filter((b) => !deal.acquirerAdvisors.includes(b));
@@ -1814,6 +1939,7 @@ export async function enrichDeal(deal: StoredDeal, sub: Submissions | null, toda
         // The value then follows from the target's share count (financials, below): NextEra / Dominion, II-VI / Coherent.
         if (deal.pricePerShare == null && deal.consideration !== "Cash" && p.impliedPerShare != null) {
           deal.pricePerShare = p.impliedPerShare;
+          deal.proxyPriceOn = proxy.date;
           if (deal.valueUsd == null) deal.financialsCheckedAt = null;
         }
         deal.proxyParser = PROXY_PARSER_VERSION;
@@ -1945,6 +2071,8 @@ export interface DealRunStats {
   advisorsFound: number;
   /** Buyers stored by name only that were linked to their SEC registrant. */
   buyersLinked: number;
+  /** Deals whose terms an amendment 8-K changed (`readAmendments`). Optional: older callers' stats lack it. */
+  amended?: number;
   /**
    * Where the run stopped at its deadline, if it did: while reading filings (the deals found are incomplete, so a rebuild
    * mustn't prune) or while enriching (every filing was read; the deals left are enriched by the next run).
@@ -1959,6 +2087,18 @@ export interface DealRunStats {
  * was exchange-listed on the deal date. Today's ticker comes from the listed-company file, by CIK or, after a
  * holding-company reorganization, by the same name without spaces (XOM). Network errors propagate (checked again).
  */
+/**
+ * A buyer linked through today's name or ticker, which this registrant took after the deal: "Coherent, Inc. (NASDAQ:COHR)"
+ * bought Rofin-Sinar in 2016 (CIK 21510); II-VI renamed itself Coherent Corp. in 2022 and took COHR, so the ticker and the
+ * name both led to II-VI (CIK 820318), whose name then, II-VI Incorporated, isn't the buyer's. Not a registrant that wasn't
+ * reporting yet (Apollo was "Tango Holdings"), nor one keeping its name.
+ */
+export function linkedByLaterName(stored: string, sub: Pick<Submissions, "name" | "formerNames" | "filings">, date: string): boolean {
+  const then = nameOn(sub, date);
+  if (normalizeName(withoutStateTag(then)) === normalizeName(withoutStateTag(sub.name)) || provablyUnlistedOn(sub, date)) return false;
+  return (sameCompany(stored, sub.name) || registrantMatches(sub.name, stored)) && !sameCompany(stored, then) && !registrantMatches(then, stored);
+}
+
 export async function resolveBuyerRegistrant(name: string, date: string, submissions: (cik: string) => Promise<Submissions | null>, directory: Directory): Promise<{ cik: string; ticker: string | null } | null> {
   const q = name.replace(/['’.,]/g, "").replace(/\s+/g, " ").trim();
   const bare = q.replace(/\s+(?:Corporation|Corp|Incorporated|Inc|Company|Co|Limited|Ltd|plc|LLC|LP|L P|NV|SA|AG)$/i, "");
@@ -2402,7 +2542,7 @@ export async function ingestDeals(
         continue;
       }
       const ctx = { filerName: displayName(filer.name), filerTickers: filer.tickers };
-      const parsed = hit.via === "item101" ? parseMergerItem(text, ctx) : withItem101Price(parsePressRelease(text, ctx), text);
+      const parsed = hit.via === "item101" ? parseMergerItem(text, ctx) : parseReleaseDoc(text, ctx);
       state.seen.add(hit.id);
       if (!parsed) continue;
       // A filer delisted since (bought: Chase Corp, Cowen, MidWestOne) isn't in today's directory: as in the backstop,
@@ -2699,6 +2839,22 @@ export async function ingestDeals(
         }
         deal.buyerLinkCheck = BUYER_LINK_VERSION;
       }
+      // Linked through a name or ticker another registrant took later (Rofin-Sinar's "Coherent, Inc." led to II-VI, today's
+      // Coherent Corp.): looked up again as it was on the deal's date.
+      if (deal.acquirer.cik) {
+        const linked = await submissions(deal.acquirer.cik);
+        if (linked && linkedByLaterName(deal.acquirer.name, linked, deal.announcedDate)) {
+          // Only when another registrant had the name then: a company that took its brand as its name keeps its link
+          // (Schlumberger → SLB, F5 Networks → F5, Fortress Transportation → FTAI).
+          const was = deal.acquirer.cik;
+          const buyer = await resolveBuyer(deal.acquirer.name, deal.announcedDate);
+          if (buyer && buyer.cik !== was && buyer.cik !== deal.target.cik) {
+            deal.acquirer = { name: deal.acquirer.name, cik: buyer.cik, ticker: buyer.ticker };
+            delete deal.reaction;
+            deal.reactionCheckedAt = undefined;
+          }
+        }
+      }
       const settlePrivate = async () => {
         const acquirerSub = deal.acquirer.cik ? await submissions(deal.acquirer.cik) : null;
         enrichPrivateDeal(deal, acquirerSub, opts.today, directory, { verifyClosing: !opts.light });
@@ -2738,6 +2894,8 @@ export async function ingestDeals(
           if (acquirerSub && !opts.light && settleDue(deal, opts.today)) await settleFromBuyerFilings(deal, acquirerSub.cik, opts.today, ["ended"]);
           if (deal.status === "Terminated") deal.milestones = undefined;
         }
+        // Amended terms the searches didn't bring, before the value and the proxy are read against them.
+        if (sub && (touched.has(deal) || OPEN.includes(deal.status)) && (await readAmendments(deal, sub, state.seen))) stats.amended = (stats.amended ?? 0) + 1;
         // No value yet: the announcement releases of the target and the buyer usually state one.
         if (sub && valueCheckDue(deal)) {
           // A date taken from a later 8-K (an amendment) moves back to the signing first, so the releases are found.

@@ -47,6 +47,13 @@ export interface StoredDeal extends Deal {
   proxyCheckedAt?: string | null;
   /** PROXY_PARSER_VERSION it was read with; a newer reader looks again at deals still missing what it reads. */
   proxyParser?: number;
+  /**
+   * The filing date of the proxy a blank price (`impliedPerShare`) or premium was filled from. A deal tidy finds topped gives
+   * them up if that proxy came after the rival's announcement: the winner's (II-VI's $281.21 on Lumentum's and MKS's bids for
+   * Coherent).
+   */
+  proxyPriceOn?: string;
+  proxyPremiumOn?: string;
   /** Proxy the fairness opinions were read from, and when the search finished (final proxy read or deal over). */
   fairnessAdsh?: string | null;
   fairnessCheckedAt?: string | null;

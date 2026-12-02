@@ -62,7 +62,15 @@ const near = (a: FilingRef, b: FilingRef) => Math.abs(Date.parse(a.date) - Date.
  */
 export function closingFiling<T extends FilingRef>(after: T[], announcedDate: string): T | undefined {
   const latest = addDays(announcedDate, 3 * 365);
-  return after.find((f) => f.date <= latest && isClosingFiling(after, f));
+  return after.find((f) => f.date <= latest && !signingChangeOfControl(f, announcedDate) && isClosingFiling(after, f));
+}
+
+/**
+ * The signing 8-K itself, with an Item 5.01 filed "to the extent required" beside Item 1.01 and no Item 2.01: no closing.
+ * Matinas (GH Power, July 13 2026) and Neuphoria (Scancell, July 24 2026) read Closed the day they signed F-4 mergers.
+ */
+export function signingChangeOfControl(f: FilingRef, announcedDate: string): boolean {
+  return /^8-K/.test(f.form) && /\b1\.01\b/.test(f.items) && /\b5\.01\b/.test(f.items) && !/\b2\.01\b/.test(f.items) && f.date <= addDays(announcedDate, 3);
 }
 
 /**

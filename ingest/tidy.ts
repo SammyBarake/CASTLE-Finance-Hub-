@@ -76,7 +76,7 @@ export function junkReason(d: StoredDeal): string | null {
   if (!d.privateTarget && (SPAC_NAME.test(d.target.name) || spacLike.test(d.target.name.trim()))) return `SPAC as target "${d.target.name}"`;
   if (spacLike.test(d.acquirer.name) || /\bSponsor\b|\bMaster Fund\b/i.test(d.acquirer.name)) return `SPAC or fund as buyer "${d.acquirer.name}"`;
   // A national bank subsidiary is a lender, not a buyer ("Citibank, N.A." in Synnex's financing for Tech Data).
-  if (/,?\s+N\.\s?A\.?$/.test(d.acquirer.name.trim())) return `a bank (lender) as buyer "${d.acquirer.name}"`;
+  if (/,?\s+N\.\s?A\.?$|,\s*National\s+Association$/i.test(d.acquirer.name.trim())) return `a bank (lender) as buyer "${d.acquirer.name}"`;
   // (A private target with a share price or premium is resolved against EDGAR during enrichment, not dropped here:
   // private banks quote per-share prices too.)
   return null;
@@ -575,6 +575,8 @@ function leaveTheWinnersProxy(group: StoredDeal[]): void {
     const rivals = group.slice(i + 1).filter((d) => !oneBuyer(earlier, d) && !d.partOfTarget);
     const later = rivals[0];
     if (!later) return;
+    giveUpWinnersFigures(earlier, later.announcedDate);
+    giveUpWinnersBanks(earlier, rivals);
     if (earlier.fairnessAdsh && rivals.some((d) => d.fairnessAdsh === earlier.fairnessAdsh)) {
       earlier.fairness = earlier.proxySections = undefined;
       earlier.fairnessAdsh = earlier.meetingDate = null;
@@ -589,6 +591,43 @@ function leaveTheWinnersProxy(group: StoredDeal[]): void {
       if (theirs(m.closed)) m.closed = null;
     }
   });
+}
+
+/**
+ * A blank price or premium that enrichment filled from a proxy filed once a rival had announced: the winner's. Lumentum's and
+ * MKS's bids for Coherent were open when they were enriched, so both took II-VI's proxy value of $281.21 a share; Lumentum's
+ * own release gave $100 in cash and 1.1851 of its shares, MKS's about $240.
+ */
+/**
+ * The brokers clauses a topped bid read from the winner's proxy: the same buying-side banks as the winner's own reading are
+ * the winner's. MKS's and Lumentum's bids for Coherent took II-VI's Allen & Company and J.P. Morgan from II-VI's joint
+ * proxy (MKS's own release names Lazard and Barclays). The buyer-side banks go and the reading is dropped, so tidy doesn't
+ * apply it again; the target's banks stay, as they advised the target through the contest.
+ */
+export function giveUpWinnersBanks(d: StoredDeal, rivals: StoredDeal[]): void {
+  const mine = d.agreementBanks;
+  if (!mine?.acquirer.length) return;
+  const same = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
+  if (!rivals.some((r) => r.agreementBanks && same(r.agreementBanks.acquirer, mine.acquirer))) return;
+  d.acquirerAdvisors = d.acquirerAdvisors.filter((b) => !mine.acquirer.includes(b));
+  d.agreementBanks = null;
+}
+
+export function giveUpWinnersFigures(d: StoredDeal, rivalOn: string): void {
+  if (d.proxyPriceOn && d.proxyPriceOn >= rivalOn) {
+    d.pricePerShare = null;
+    delete d.proxyPriceOn;
+    if (d.valueImplied) {
+      d.valueUsd = null;
+      d.valueKind = null;
+      delete d.valueImplied;
+    }
+    d.financialsCheckedAt = null;
+  }
+  if (d.proxyPremiumOn && d.proxyPremiumOn >= rivalOn) {
+    d.premiumPct = null;
+    delete d.proxyPremiumOn;
+  }
 }
 
 /** Acquirer name of a SPAC (blank-check company), out of scope as a buyer. */
